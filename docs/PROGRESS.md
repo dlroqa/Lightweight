@@ -3614,3 +3614,118 @@ Test Connection to scripted Jev only, ownership on quit, and that no key or toke
 from `artifacts-*`, and a path-filtered `pull_request` trigger runs everything but the draft on gate changes. The
 version bump is the usual seven files (Cargo.lock: the 18 workspace crates only). No build ran on the dev box; every
 build, test and package is on GitHub Actions.
+
+## Release v0.8.1 (published 2026-10-10)
+
+**Release commit.** Merge **`32530a3`** (`32530a36ed1ad69ac8ba62b04f67dd25f5de5fa9`,
+PR #70). Since the preparation entry above, three more PRs went into the
+release:
+
+- **#68** (`e0d2946`) the release preparation itself: the version bump, the
+  `[0.8.1]` changelog and the packaged-desktop gate
+  (`scripts/smoke-packaged-desktop.sh`).
+- **#69** (`5019c59`) makes `release.yml` draft only from the packages, and
+  the verifier fetch only the packages and `SHA256SUMS`, so the gate's
+  screenshots can never become release assets.
+- **#70** (`32530a3`) retries an inconclusive Router probe before the
+  desktop calls a port taken.
+
+**Candidate retired before a draft existed.** The first `v0.8.1` tag, on
+`5019c59`, started release run
+[38081253174](https://github.com/dlroqa/Lightweight/actions/runs/38081253174).
+The new gate failed on the Intel half of the DMG: `no Router is started at
+launch ("Router — Port 18435 is in use by another program")`. A single
+launch-time probe had timed out on a slow start and reported a free port as
+taken. The draft job was skipped, so nothing was drafted or published. #70
+fixed the probe, and the tag was moved to `32530a3`.
+
+**Gates on `32530a3`.**
+
+- Check
+  [38086455760](https://github.com/dlroqa/Lightweight/actions/runs/38086455760)
+  and render
+  [38086455734](https://github.com/dlroqa/Lightweight/actions/runs/38086455734)
+  (`push` on master): success.
+- Live Jev
+  [38086483597](https://github.com/dlroqa/Lightweight/actions/runs/38086483597):
+  success, 36 `[ok]`. The Router and classifier are unchanged from 0.8.0.
+
+**Release.** Annotated tag `v0.8.1` (object `8b6bec1`, `Release v0.8.1`) on
+`32530a3`. Release run
+[38087415098](https://github.com/dlroqa/Lightweight/actions/runs/38087415098)
+passed all six jobs: the Flatpak, linux-x64, macos-universal, windows-x64,
+the Intel half of the DMG, and the draft. Each package passed the
+packaged-desktop gate before the draft was made.
+
+- **Provenance:** 7 subjects
+  ([54680771](https://github.com/dlroqa/Lightweight/attestations/54680771),
+  Rekor 3193858992).
+- **Verifier:** before publication,
+  [38087993022](https://github.com/dlroqa/Lightweight/actions/runs/38087993022)
+  (`workflow_run`, from the run's artifacts); after publication,
+  [38092857758](https://github.com/dlroqa/Lightweight/actions/runs/38092857758)
+  (from the published release, GitHub digests included). Both report
+  `8 files, 7 checksums, 7 attestations`, bound to `release.yml @
+  refs/tags/v0.8.1, 32530a3`.
+
+**Published state.** <https://github.com/dlroqa/Lightweight/releases/tag/v0.8.1>
+(release 409218291), Latest, not a prerelease, published
+2026-10-10T22:49:31Z. `SHA256SUMS` matches every GitHub asset digest.
+
+| Asset | SHA-256 |
+|---|---|
+| `Lightweight-0.8.1-mac-universal.dmg` | `d97b03312729d3732b07d0d743b38926db010a38e7ac6e5c60c6da4be4a17195` |
+| `Lightweight-Setup-0.8.1-x64.exe` | `72aba5f640f2f2db759a3ed1d5449a6e2cf86c43892be68cbb715e69a8ed2fee` |
+| `Lightweight-0.8.1-linux-x86_64.AppImage` | `e4859583a0fe6ea8921201bea1fe0941c0689b5713f46e934e608205e67b3737` |
+| `Lightweight-0.8.1-linux-x86_64.flatpak` | `def0861c96ef0ded5e3b1edc3629437f62e1dc21b513e4f05748679780883a7d` |
+| `hermes-0.8.1-aarch64-apple-darwin.tar.gz` | `2868046023e3debe731f226d00b2680de35994fa0407b4527c03d31c4668a5ef` |
+| `hermes-0.8.1-x86_64-pc-windows-msvc.zip` | `06b04fdb5ffa7a071ad3e4540fad0f9bc39673447db4150d6b9dba1d913efca2` |
+| `hermes-0.8.1-x86_64-unknown-linux-gnu.tar.gz` | `2cf51c96acf643e46f1970b302a1144bccb3096fb798e1c5c562d96d44e7c917` |
+| `SHA256SUMS` | `c34fcde811c74d457e24364b1b70a4d19a2fcf9a72e037a83e67ec91e073e35e` |
+
+v0.8.0 is unchanged: tag object `91950e6` → `a1a4833`, published
+2026-10-10T01:13:11Z.
+
+**Still open from v0.8.0, not addressed in v0.8.1.**
+
+- **rustls** is still 0.23.43 in `Cargo.lock` (RUSTSEC-2026-0285, fixed in
+  0.23.45).
+- **Main window hardening:** the new Router window has a navigation guard
+  and opens only web links externally, but the main window still has no
+  `will-navigate` guard, its `setWindowOpenHandler` passes any URL to
+  `shell.openExternal`, and there is no CSP.
+- No scheduled advisory scan.
+
+**Next:** nothing started. v0.8.1 is immutable. The maintenance backlog
+above waits for approval.
+
+*Update 2026-12-12:* rustls is 0.23.46 on master (#73). The main-window
+items and the scheduled scan are tracked as #75–#78. See the next section.
+
+## Security fixes and download progress (2026-12-12, master `2f2197b`)
+
+Merged in this order, each on its own final commit's green checks, with
+master verified after each merge:
+
+- **#72** → `8bedc04`. CI repair for environment drift: the OSV 404 alias
+  crash, `ubuntu-latest` 26.04 vs Playwright 1.55, and the missing `unzip` on
+  Windows, which had made the zip-separator check print `ok` unread. Plus
+  three dependency fixes (#80–#82, merged into #72's branch first):
+  - zip 9.0.5 (critical GHSA-m665-v7pm-7grj and five more);
+  - Electron 43.9.2 (GHSA-jr5w-w6x2-84p9);
+  - react-router 7.18.7 (three high).
+  It also adds the `engine download` workflow, which downloads, verifies,
+  unpacks and runs the genuine pinned engine. Windows (zip) and Linux
+  (tar.gz) both passed on `ea823e6`.
+- **#73** → `930cda6`. rustls 0.23.46.
+- **#79** → `2a61379`. A model link's secrets (token, `user:pw@`) no longer
+  reach download errors, the job list, the log or the catalog file.
+- **#74** → `2f2197b`. Download progress in the Models table: pending rows,
+  real bytes and percentage, an indeterminate bar for an unknown size,
+  reconciliation, failure and cancel. Adds `POST /api/v1/jobs/{id}/cancel`
+  and the job `subject`. Rendered in the browser and in Electron, light and
+  dark.
+
+Open: #84 (a refused Router URL is echoed with its credentials). The
+remaining advisories are build- and test-only, plus rustls-webpki 0.103.16
+(RUSTSEC-2026-0382). No release has been cut.
