@@ -34,6 +34,10 @@ All notable changes to this project are documented in this file.
   The reason now names the link by scheme, host and path only. The log line for
   a finished download no longer keeps `user:password@` in front of the host,
   and the link recorded in the catalog file is stored without credentials.
+- Electron 43.5.1 → **43.9.2**, the newest release of the 43 line the app
+  already uses. It fixes GHSA-jr5w-w6x2-84p9 (high: compromised eMudhra
+  intermediate certificates, fixed in 43.8.1). Only Electron moved in the
+  desktop lockfile.
 
 ## [0.8.1] - 2026-10-10
 
