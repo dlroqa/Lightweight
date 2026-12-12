@@ -72,6 +72,18 @@ pub enum AddModel {
     },
 }
 
+impl AddModel {
+    /// A name for the model this asks for, safe to show anywhere: the pinned
+    /// id, or the file name a link's model will be saved under. Never the link
+    /// itself, whose query string can carry a token.
+    pub fn display_name(&self) -> String {
+        match self {
+            Self::Pinned { id } => id.clone(),
+            Self::Link { url, .. } => file_name_from_url(url),
+        }
+    }
+}
+
 /// Adds models to the catalog.
 #[derive(Debug)]
 pub struct Installer {
@@ -533,21 +545,37 @@ fn file_name_from_url(url: &str) -> String {
 /// What gets stored in the catalog file. A link can carry a token, and the
 /// catalog is a file a user might reasonably paste into a bug report.
 fn strip_query(url: &str) -> String {
-    url.split(['?', '#']).next().unwrap_or(url).to_owned()
+    // Credentials too: `https://user:password@host/…` would otherwise be
+    // written into the catalog file as they were typed.
+    lightweight_download::redact_url(url)
 }
 
 /// The host part of a URL, for logging.
 fn host_of(url: &str) -> String {
-    url.strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .and_then(|rest| rest.split('/').next())
-        .unwrap_or("unknown")
-        .to_owned()
+    // Parsed rather than split on `/`, which kept `user:password@` in front
+    // of the host and so wrote credentials into the log.
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".to_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_display_name_never_carries_the_link_or_its_token() {
+        let link = AddModel::Link {
+            url: "https://user:pw@example.com/o/r/Model-Q4_K_M.gguf?token=secret#x".into(),
+            sha256: None,
+        };
+        assert_eq!(link.display_name(), "Model-Q4_K_M.gguf");
+        let pinned = AddModel::Pinned {
+            id: "smollm2-135m-instruct-q4_k_m".into(),
+        };
+        assert_eq!(pinned.display_name(), "smollm2-135m-instruct-q4_k_m");
+    }
 
     #[test]
     fn a_file_name_is_taken_from_the_link_but_never_trusted() {
@@ -592,6 +620,13 @@ mod tests {
             "huggingface.co"
         );
         assert_eq!(host_of("nonsense"), "unknown");
+    }
+
+    #[test]
+    fn credentials_never_reach_the_log_or_the_catalog_file() {
+        let link = "https://user:hunter2@example.com/o/m.gguf?token=sekrit";
+        assert_eq!(host_of(link), "example.com");
+        assert_eq!(strip_query(link), "https://example.com/o/m.gguf");
     }
 
     /// A file that exists no matter where the test is run from.

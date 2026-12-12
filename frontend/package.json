@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && npm run test && vite build",
-    "test": "node --experimental-strip-types --test src/screens/router/*.test.ts",
+    "test": "node --experimental-strip-types --test src/screens/router/*.test.ts src/screens/downloads/*.test.ts",
     "typecheck": "tsc --noEmit",
     "preview": "vite preview"
   },
@@ -15,7 +15,7 @@
     "lucide-react": "^0.469.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
-    "react-router-dom": "^7.1.1"
+    "react-router-dom": "^7.18.7"
   },
   "devDependencies": {
     "@types/node": "^26.2.0",

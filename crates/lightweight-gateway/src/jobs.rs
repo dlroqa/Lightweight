@@ -101,6 +101,23 @@ pub enum Stage {
     },
 }
 
+/// What a job is about: enough for a list to name the model a download is
+/// fetching before the catalog has an entry for it.
+///
+/// Never a whole URL. A link can carry a token in its query string, and the
+/// job list is served to every panel that asks, so a link is named by its file
+/// name alone, exactly as the file will be named on disk.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Subject {
+    /// Where the model comes from: `pinned`, `link` or `file`.
+    pub source: &'static str,
+    /// The pinned id, or the file name of a link or an imported file.
+    pub name: String,
+    /// The alias the model will be given once it is in the catalog.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+}
+
 /// One long operation.
 #[derive(Debug)]
 pub struct Job {
@@ -108,18 +125,21 @@ pub struct Job {
     pub kind: JobKind,
     /// Unix seconds.
     pub started_at: u64,
+    /// What it is about, when the caller said. Fixed at the start.
+    pub subject: Option<Subject>,
     state: Mutex<JobState>,
     updates: broadcast::Sender<JobState>,
     cancel: CancellationToken,
 }
 
 impl Job {
-    fn new(kind: JobKind, cancel: CancellationToken) -> Self {
+    fn new(kind: JobKind, subject: Option<Subject>, cancel: CancellationToken) -> Self {
         let (updates, _) = broadcast::channel(UPDATE_BACKLOG);
         Self {
             id: JobId::new(),
             kind,
             started_at: unix_now(),
+            subject,
             state: Mutex::new(JobState::Running {
                 stage: Stage::Queued,
             }),
@@ -190,7 +210,17 @@ impl Jobs {
 
     /// Start tracking a job, rooted in the gateway's shutdown token.
     pub fn start(&self, kind: JobKind, shutdown: &CancellationToken) -> Arc<Job> {
-        let job = Arc::new(Job::new(kind, shutdown.child_token()));
+        self.start_about(kind, None, shutdown)
+    }
+
+    /// Start tracking a job that is about something a list can name.
+    pub fn start_about(
+        &self,
+        kind: JobKind,
+        subject: Option<Subject>,
+        shutdown: &CancellationToken,
+    ) -> Arc<Job> {
+        let job = Arc::new(Job::new(kind, subject, shutdown.child_token()));
         let mut inner = self.lock();
         inner.insert(job.id.get(), Arc::clone(&job));
         prune(&mut inner);
@@ -241,6 +271,24 @@ fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_job_keeps_what_it_is_about_and_a_plain_start_is_about_nothing() {
+        let jobs = Jobs::new();
+        let subject = Subject {
+            source: "pinned",
+            name: "smollm2-135m-instruct-q4_k_m".into(),
+            alias: Some("Small".into()),
+        };
+        let about = jobs.start_about(
+            JobKind::Download,
+            Some(subject.clone()),
+            &CancellationToken::new(),
+        );
+        assert_eq!(about.subject.as_ref(), Some(&subject));
+        let plain = jobs.start(JobKind::Load, &CancellationToken::new());
+        assert_eq!(plain.subject, None);
+    }
 
     #[test]
     fn a_new_job_is_running_and_has_done_nothing() {

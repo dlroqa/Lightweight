@@ -8,6 +8,7 @@
 /e2e/node_modules
 /e2e/screens
 /e2e/desktop-screens
+/e2e/desktop-downloads
 /fixtures/generated
 /runtime
 *.gguf

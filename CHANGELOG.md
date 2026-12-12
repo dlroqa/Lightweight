@@ -4,6 +4,65 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Download progress in the Models table.** A model being downloaded or
+  imported now appears in the Models table at once, as a row of its own, with
+  its status (Queued, Preparing, Downloading, Verifying, Adding) and a progress
+  bar showing the real bytes and percentage. A download whose size is unknown
+  gets an indeterminate bar that says so. Several downloads each get their own
+  row. A finished download stays until the catalog lists the model, then gives
+  way to the installed row. A failed one keeps the gateway's message and remedy
+  until dismissed, and a pinned one can be downloaded again from the row.
+- **Cancelling a download or an import**, from its row, or with
+  `POST /api/v1/jobs/{id}/cancel`. A cancelled download keeps its partial file,
+  so downloading it again resumes. Loads and benchmarks cannot be cancelled
+  this way.
+- Jobs for downloads and imports now carry a `subject`: the pinned id or the
+  file name, never the link itself.
+
+### Security
+
+- **A model link's secrets could appear in a failed download's message.** When
+  a link download failed, its reason carried the whole link, because the HTTP
+  library appends the URL to its errors. That included a token in the query
+  string, `user:password@` credentials, and the URL after a redirect, which can
+  be a pre-signed one. The message reaches the job list, the panel and the log.
+  The reason now names the link by scheme, host and path only. The log line for
+  a finished download no longer keeps `user:password@` in front of the host,
+  and the link recorded in the catalog file is stored without credentials.
+- rustls 0.23.43 → **0.23.46**. It fixes RUSTSEC-2026-0285 /
+  GHSA-2mjx-qc3c-rqvc (moderate: TLS 1.3 handshake messages accepted across
+  encryption levels, fixed in 0.23.45). It also fixes the four advisories
+  published against 0.23.45 (RUSTSEC-2026-0346, -0347, -0348, -0349). Three
+  of those need features this build does not use (Brotli certificate
+  compression, ECH, a custom session store). The fourth, -0349, can make a
+  later connection to the same host use a classical key exchange instead of a
+  hybrid one, and it applies to the default client, which keeps resumption
+  on. Nothing else in `Cargo.lock` moved, and the workspace now requires
+  0.23.46.
+- `zip` 8.6.0 → **9.0.5**, which `hermes` uses to unpack the engine archive it
+  downloads and a release update. It fixes GHSA-m665-v7pm-7grj /
+  RUSTSEC-2026-0548 (critical: two headers disagreeing about an entry, so a
+  check and the extraction can see different files) and the decoder DoS
+  GHSA-9hj8-73fh-9963. Five of the six advisories are about `zip`'s own
+  `extract()`, which this code never calls: it walks the entries itself,
+  through `enclosed_name` and its own `safe_join`. The update follows the
+  crate's own dependency moves (zstd 0.14, lzma-rust2 0.22, ppmd-rust 1.6,
+  typed-path 0.12.4, constant_time_eq 0.6, and a new pure-Rust `nix`). Nothing
+  else moved.
+- Electron 43.5.1 → **43.9.2**, the newest release of the 43 line the app
+  already uses. It fixes GHSA-jr5w-w6x2-84p9 (high: compromised eMudhra
+  intermediate certificates, fixed in 43.8.1). Only Electron moved in the
+  desktop lockfile.
+- react-router and react-router-dom 7.18.2 → **7.18.7**, the newest 7.18
+  release. It fixes GHSA-x8j4-g9rr-8j87 (high: ReDoS in `matchPath` and
+  `matchRoutes`, which the panel's router runs). It also fixes
+  GHSA-2rq8-3rm6-2w8f and GHSA-qhgm-jj2j-75wj, which are about server rendering
+  and the turbo-stream deserializer; the panel uses neither. Only the two
+  packages moved in `frontend/package-lock.json`, plus the dev-only marks that
+  follow from react-router's new optional peer on `@types/react`.
+
 ## [0.8.1] - 2026-10-10
 
 This patch release brings the router's **Jev Settings into the desktop

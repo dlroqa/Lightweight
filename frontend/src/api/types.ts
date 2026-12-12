@@ -394,11 +394,23 @@ export type JobState =
     }
   | { state: "cancelled" };
 
+/**
+ * What a job is about, as the gateway names it. Never a whole link: a link is
+ * named by its file name, so a token in its query string cannot reach a list.
+ */
+export interface JobSubject {
+  source: "pinned" | "link" | "file";
+  name: string;
+  alias?: string;
+}
+
 export interface Job {
   id: number;
   kind: string;
   started_at: number;
   status: JobState;
+  /** Present for downloads and imports started by a gateway that names them. */
+  subject?: JobSubject;
 }
 
 export interface LogRecord {
