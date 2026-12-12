@@ -181,7 +181,12 @@ async function main() {
       const listed = await row.waitFor({ timeout: TIMEOUT }).then(() => true, () => false);
       report.installedRow = listed && (await row.innerText()).includes("Available");
       check(report.installedRow, "the Models table lists it as Available");
-      check((await page.locator(`tr.pending-row[data-job="${id}"]`).count()) === 0, "its download row has given way");
+      // Polled, not read once: the panel asks for jobs once a second, so for up
+      // to a second after the catalog lists the model its last-seen job can
+      // still be "downloading" (seen on a real run).
+      const pending = page.locator(`tr.pending-row[data-job="${id}"]`);
+      const gone = await pending.waitFor({ state: "detached", timeout: TIMEOUT }).then(() => true, () => false);
+      check(gone, "its download row has given way");
       await page.screenshot({ path: join(OUT_DIR, "real-host-installed-light.png") });
       await setTheme(app, page, "dark");
       await page.screenshot({ path: join(OUT_DIR, "real-host-installed-dark.png") });
