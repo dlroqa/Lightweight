@@ -4,6 +4,30 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- `zip` 8.6.0 → **9.0.5**, which `hermes` uses to unpack the engine archive it
+  downloads and a release update. It fixes GHSA-m665-v7pm-7grj /
+  RUSTSEC-2026-0548 (critical: two headers disagreeing about an entry, so a
+  check and the extraction can see different files) and the decoder DoS
+  GHSA-9hj8-73fh-9963. Five of the six advisories are about `zip`'s own
+  `extract()`, which this code never calls: it walks the entries itself,
+  through `enclosed_name` and its own `safe_join`. The update follows the
+  crate's own dependency moves (zstd 0.14, lzma-rust2 0.22, ppmd-rust 1.6,
+  typed-path 0.12.4, constant_time_eq 0.6, and a new pure-Rust `nix`). Nothing
+  else moved.
+- Electron 43.5.1 → **43.9.2**, the newest release of the 43 line the app
+  already uses. It fixes GHSA-jr5w-w6x2-84p9 (high: compromised eMudhra
+  intermediate certificates, fixed in 43.8.1). Only Electron moved in the
+  desktop lockfile.
+- react-router and react-router-dom 7.18.2 → **7.18.7**, the newest 7.18
+  release. It fixes GHSA-x8j4-g9rr-8j87 (high: ReDoS in `matchPath` and
+  `matchRoutes`, which the panel's router runs). It also fixes
+  GHSA-2rq8-3rm6-2w8f and GHSA-qhgm-jj2j-75wj, which are about server rendering
+  and the turbo-stream deserializer; the panel uses neither. Only the two
+  packages moved in `frontend/package-lock.json`, plus the dev-only marks that
+  follow from react-router's new optional peer on `@types/react`.
+
 ## [0.8.1] - 2026-10-10
 
 This patch release brings the router's **Jev Settings into the desktop

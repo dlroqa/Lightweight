@@ -36,13 +36,41 @@ else
       # name rather than a path. `unzip` only warns about it, and a warning is
       # exit status 1, so the first symptom was this script dying with no
       # message at all.
-      if unzip -l "$archive" | grep -q '\\'; then
-        fail "the zip uses backslash separators; it would unpack to one file"
+      #
+      # Read with Python's zipfile, not `unzip`: the Windows runner image
+      # stopped shipping `unzip`, and a missing tool once made this check
+      # print "ok" without reading the archive (the pipeline failed, so the
+      # `if` took its else branch). Every hosted runner has Python, and a
+      # missing interpreter is a failure here, never a pass.
+      # The first interpreter that actually runs: on Windows `python3` can be
+      # the Microsoft Store stub, which is on PATH but is not Python.
+      py=""
+      for candidate in python3 python py; do
+        if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c "import zipfile" >/dev/null 2>&1; then
+          py="$candidate"
+          break
+        fi
+      done
+      if [ -z "$py" ]; then
+        fail "no Python to read the zip with"
       else
-        pass "the zip uses the separator the format specifies"
+        case "$("$py" - "$archive" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    print("backslash" if any("\\" in n for n in z.namelist()) else "slash")
+PY
+)" in
+          slash) pass "the zip uses the separator the format specifies" ;;
+          backslash) fail "the zip uses backslash separators; it would unpack to one file" ;;
+          *) fail "the zip could not be read" ;;
+        esac
+        # zipfile refuses entries that would land outside the directory.
+        "$py" - "$archive" "$work" <<'PY' || fail "the zip could not be unpacked"
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    z.extractall(sys.argv[2])
+PY
       fi
-      # Exit 1 is `unzip`'s warning status, not a failure; 2 and above are.
-      unzip -q "$archive" -d "$work" || [ "$?" -le 1 ]
       ;;
   esac
   binary="$(find "$work" -name 'hermes' -o -name 'hermes.exe' | head -1)"

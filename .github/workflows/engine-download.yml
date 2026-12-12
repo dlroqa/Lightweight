@@ -1,0 +1,59 @@
+# The pinned inference engine, downloaded and unpacked for real.
+#
+# The offline gate (check.yml) never fetches the engine. This does, on the two
+# archive formats the manifest ships: a zip on Windows (which exercises the
+# `zip` crate against the genuine release asset) and a tar.gz on Linux. Each
+# run downloads the asset from the llama.cpp GitHub release, checks it against
+# the digest pinned in crates/lightweight-backend-llamacpp/src/manifest.rs,
+# unpacks it through the same code `hermes serve` uses, and runs the server's
+# `--version`. No model is loaded.
+name: engine download
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/engine-download.yml
+      - Cargo.lock
+      - crates/lightweight-backend-llamacpp/src/acquire.rs
+      - crates/lightweight-backend-llamacpp/src/manifest.rs
+      - crates/lightweight-backend-llamacpp/tests/real_engine_install.rs
+      - crates/lightweight-download/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: engine-download-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  engine:
+    name: engine download (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: windows-x64, zip
+          - os: ubuntu-latest
+            label: linux-x64, tar.gz
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned toolchain
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: engine-download
+      - name: Download, verify, unpack and run the pinned engine
+        env:
+          HERMES_TEST_ENGINE_DOWNLOAD: '1'
+        run: cargo test -p lightweight-backend-llamacpp --test real_engine_install -- --nocapture

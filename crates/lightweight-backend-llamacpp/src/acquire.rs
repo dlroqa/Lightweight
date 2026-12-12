@@ -279,8 +279,13 @@ fn extract_zip(archive: &Path, install_dir: &Path) -> Result<(), BackendError> {
         // result is joined through `safe_join` as well rather than relying on a
         // single check for something this consequential.
         let Some(raw) = entry.enclosed_name() else {
+            // zip 9 reports a name it cannot decode as an error rather than
+            // as text; either way the entry is refused.
+            let shown = entry
+                .name()
+                .map_or_else(|_| "(undecodable)".to_owned(), |name| name.into_owned());
             return Err(BackendError::RuntimeDownloadFailed {
-                reason: format!("archive entry {} has an unsafe name", entry.name()),
+                reason: format!("archive entry {shown} has an unsafe name"),
             });
         };
         let name = strip_prefix(&raw, strip.as_deref());
