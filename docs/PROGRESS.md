@@ -3698,3 +3698,34 @@ v0.8.0 is unchanged: tag object `91950e6` → `a1a4833`, published
 
 **Next:** nothing started. v0.8.1 is immutable. The maintenance backlog
 above waits for approval.
+
+*Update 2026-12-12:* rustls is 0.23.46 on master (#73). The main-window
+items and the scheduled scan are tracked as #75–#78. See the next section.
+
+## Security fixes and download progress (2026-12-12, master `2f2197b`)
+
+Merged in this order, each on its own final commit's green checks, with
+master verified after each merge:
+
+- **#72** → `8bedc04`. CI repair for environment drift: the OSV 404 alias
+  crash, `ubuntu-latest` 26.04 vs Playwright 1.55, and the missing `unzip` on
+  Windows, which had made the zip-separator check print `ok` unread. Plus
+  three dependency fixes (#80–#82, merged into #72's branch first):
+  - zip 9.0.5 (critical GHSA-m665-v7pm-7grj and five more);
+  - Electron 43.9.2 (GHSA-jr5w-w6x2-84p9);
+  - react-router 7.18.7 (three high).
+  It also adds the `engine download` workflow, which downloads, verifies,
+  unpacks and runs the genuine pinned engine. Windows (zip) and Linux
+  (tar.gz) both passed on `ea823e6`.
+- **#73** → `930cda6`. rustls 0.23.46.
+- **#79** → `2a61379`. A model link's secrets (token, `user:pw@`) no longer
+  reach download errors, the job list, the log or the catalog file.
+- **#74** → `2f2197b`. Download progress in the Models table: pending rows,
+  real bytes and percentage, an indeterminate bar for an unknown size,
+  reconciliation, failure and cancel. Adds `POST /api/v1/jobs/{id}/cancel`
+  and the job `subject`. Rendered in the browser and in Electron, light and
+  dark.
+
+Open: #84 (a refused Router URL is echoed with its credentials). The
+remaining advisories are build- and test-only, plus rustls-webpki 0.103.16
+(RUSTSEC-2026-0382). No release has been cut.
