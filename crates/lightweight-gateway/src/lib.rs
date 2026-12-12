@@ -125,6 +125,7 @@ pub fn app(state: Arc<GatewayState>) -> Router {
         .route("/api/v1/jobs", get(control::jobs))
         .route("/api/v1/jobs/{id}", get(control::job))
         .route("/api/v1/jobs/{id}/events", get(control::job_events))
+        .route("/api/v1/jobs/{id}/cancel", post(control::cancel_job))
         .route("/api/v1/system", get(system::system))
         .route("/api/v1/gateway", get(control::gateway))
         .route("/api/v1/events", get(control::events))

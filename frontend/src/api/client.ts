@@ -269,6 +269,9 @@ export const api = {
 
   jobs: () => request<ListBody<Job>>("/api/v1/jobs").then((body) => body.data),
   job: (id: number) => request<Job>(`/api/v1/jobs/${id}`),
+  /** Ask a download or an import to stop. It settles as `cancelled`. */
+  cancelJob: (id: number) =>
+    request<Job>(`/api/v1/jobs/${id}/cancel`, { method: "POST" }),
 
   logs: (query: {
     level?: string;

@@ -665,6 +665,16 @@ because a tab closed — and a watcher that arrives late is given the job's
 current state before any new events, so a job that finished in the gap cannot
 leave it waiting forever.
 
+Cancelling is that separate act: `POST /api/v1/jobs/{id}/cancel`. It is
+accepted only for a download or an import still running, and the job settles
+as `cancelled` at its next chunk; a download's partial file is kept, so asking
+for the same model again resumes it. A load or a benchmark is refused, because
+stopping one halfway would leave the engine in a state nobody chose. A
+download or an import also carries a `subject`: where the model comes from and
+its pinned id or file name, never a link, whose query string can carry a token.
+That is what lets the panel show a model in its Models table, with a progress
+bar, before the catalog has an entry for it.
+
 Progress is throttled to one update per whole percent. Unthrottled, a 16 MB
 engine download produced 1,010 SSE frames per watcher, and a gigabyte model
 would produce around 65,000 — measurable CPU on a box that has none to spare.
