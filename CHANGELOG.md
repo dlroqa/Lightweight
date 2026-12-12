@@ -20,6 +20,13 @@ All notable changes to this project are documented in this file.
   already uses. It fixes GHSA-jr5w-w6x2-84p9 (high: compromised eMudhra
   intermediate certificates, fixed in 43.8.1). Only Electron moved in the
   desktop lockfile.
+- react-router and react-router-dom 7.18.2 → **7.18.7**, the newest 7.18
+  release. It fixes GHSA-x8j4-g9rr-8j87 (high: ReDoS in `matchPath` and
+  `matchRoutes`, which the panel's router runs). It also fixes
+  GHSA-2rq8-3rm6-2w8f and GHSA-qhgm-jj2j-75wj, which are about server rendering
+  and the turbo-stream deserializer; the panel uses neither. Only the two
+  packages moved in `frontend/package-lock.json`, plus the dev-only marks that
+  follow from react-router's new optional peer on `@types/react`.
 
 ## [0.8.1] - 2026-10-10
 
