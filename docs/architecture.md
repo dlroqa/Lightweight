@@ -666,9 +666,12 @@ current state before any new events, so a job that finished in the gap cannot
 leave it waiting forever.
 
 Cancelling is that separate act: `POST /api/v1/jobs/{id}/cancel`. It is
-accepted only for a download or an import still running, and the job settles
-as `cancelled` at its next chunk; a download's partial file is kept, so asking
-for the same model again resumes it. A load or a benchmark is refused, because
+accepted only for a download or an import still running. A download settles
+as `cancelled` as soon as the token is seen, which is not "at the next chunk":
+the wait for the host's answer and for each chunk is raced against the cancel,
+because the transfer a person most wants to stop is the one whose host has
+stopped sending. Its partial file is kept, so asking for the same model again
+resumes it. A load or a benchmark is refused, because
 stopping one halfway would leave the engine in a state nobody chose. A
 download or an import also carries a `subject`: where the model comes from and
 its pinned id or file name, never a link, whose query string can carry a token.
@@ -678,6 +681,25 @@ bar, before the catalog has an entry for it.
 Progress is throttled to one update per whole percent. Unthrottled, a 16 MB
 engine download produced 1,010 SSE frames per watcher, and a gigabyte model
 would produce around 65,000 — measurable CPU on a box that has none to spare.
+
+How this is tested, in three tiers that are kept apart on purpose:
+
+* **Scripted jobs** (`e2e/download-scenario.mjs`, in the browser render and the
+  desktop app). The gateway's job answers are scripted, so the table can be
+  shown states a single real download cannot produce at once: several rows,
+  Queued, Verifying, Adding. It proves the table, not the downloader.
+* **Controlled real downloads** (`e2e/desktop-real-downloads.mjs`, desktop app,
+  every pull request). Nothing is scripted: the Gateway's downloader fetches a
+  generated GGUF over HTTPS from a host on the runner that releases bytes only
+  when the test says, so an intermediate state is held still while the table
+  is compared with the job API. The host is trusted through a CA made for the
+  run and given to the Gateway as `SSL_CERT_FILE`; a host signed by another CA
+  must be refused, which is what shows verification is still on.
+* **A real host** (`e2e/desktop-real-host.mjs`, the `model download smoke`
+  workflow: manual, weekly, and on changes to itself or to the downloader). A revision-pinned
+  SmolLM2-135M from Hugging Face, checked against its sha256. It records
+  whether an intermediate state was *observed*; a fast transfer can finish
+  between two polls, and that is reported, not counted as a pass.
 
 ## Why an install is three phases
 

@@ -1,0 +1,94 @@
+# A real model from a real host, through the real desktop app.
+#
+# Downloads SmolLM2-135M-Instruct Q4_K_M (105,454,432 bytes, Apache-2.0) from
+# Hugging Face, pinned to an exact repository commit and checked against its
+# sha256, by starting it from the desktop app's Models page. Checks the job, the
+# catalog entry and the installed row, light and dark, and writes what it
+# observed — including whether an intermediate progress state was actually seen
+# — to the run summary and a JSON report.
+#
+# Not part of the pull-request gate: it depends on an external host. It runs on
+# demand, weekly, and on a pull request that changes the smoke test itself or
+# the code that downloads and installs a model.
+# A host outage or rate limit fails the run with that reason; it is never
+# reported as a pass.
+#
+# Cost per run: ~100 MB downloaded, ~100 MB of runner disk (removed at the end
+# of the step), and typically 10–20 minutes of one ubuntu-latest runner, most
+# of it the debug build (warm Rust cache: a few minutes). The download itself
+# is usually seconds on a GitHub-hosted runner.
+name: model download smoke
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Mondays 06:17 UTC: off the hour, as GitHub asks of scheduled workflows.
+    - cron: '17 6 * * 1'
+  # As engine-download.yml does for the engine: a change to the code that
+  # fetches and installs a model is proven against a real host before merge.
+  pull_request:
+    paths:
+      - .github/workflows/model-download-smoke.yml
+      - scripts/smoke-real-model-download.sh
+      - e2e/desktop-real-host.mjs
+      - crates/lightweight-download/**
+      - crates/lightweight-catalog/src/install.rs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: model-download-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  smoke:
+    name: real-host model download (desktop)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the pinned toolchain
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: render-desktop
+          save-if: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            apps/desktop/package-lock.json
+            e2e/package-lock.json
+
+      - run: npm ci --prefix frontend
+      - run: npm ci --prefix apps/desktop
+      - run: npm ci --prefix e2e
+
+      - name: Download a pinned model from Hugging Face in the desktop app
+        run: |
+          df -h "$RUNNER_TEMP" | tail -1
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          xvfb-run --auto-servernum bash ./scripts/smoke-real-model-download.sh
+          df -h "$RUNNER_TEMP" | tail -1
+
+      - name: Upload the report and screenshots
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: real-host-download
+          path: e2e/desktop-real-host/
+          if-no-files-found: error
+          retention-days: 14

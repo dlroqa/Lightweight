@@ -704,6 +704,37 @@ textarea {
   overflow-x: auto;
 }
 
+/* The Models table at the desktop app's narrowest window (960 px, rail open)
+   was wider than its card, so a row's Status and its Cancel sat off-screen
+   behind a horizontal scroll. Its width is set by the cells' padding more than
+   their content, so a narrow container tightens the padding rather than
+   dropping columns. A container query, not a media query: what matters is the
+   card's width, which the rail changes. */
+.table-fit {
+  container-type: inline-size;
+}
+
+@container (max-width: 820px) {
+  .table-fit .table th,
+  .table-fit .table td {
+    padding-left: var(--space-2);
+    padding-right: var(--space-2);
+  }
+
+  .table-fit .table th {
+    letter-spacing: 0;
+  }
+
+  /* Padding alone was not enough: an auto-layout table never makes a column
+     narrower than its longest unbreakable word, so one long model name pushed
+     the actions column out of view again (measured in CI: 664 px needed of
+     632). Letting the name column break inside a word, only when it must, is
+     what bounds the table by its headers, status and actions instead. */
+  .table-fit .table td:first-child {
+    overflow-wrap: anywhere;
+  }
+}
+
 /* ------------------------------------------------- pending model rows --- */
 
 /* A model on its way into the catalog. A rule in the row's own tone on its
