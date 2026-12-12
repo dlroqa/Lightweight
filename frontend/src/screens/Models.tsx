@@ -253,7 +253,7 @@ export function Models() {
               hint="Add one from the pinned list, paste a direct .gguf link, or import a file already on this machine."
             />
           ) : (
-            <div className="scroll-x">
+            <div className="scroll-x table-fit">
               <table className="table">
                 <thead>
                   <tr>

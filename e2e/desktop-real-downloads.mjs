@@ -401,15 +401,31 @@ async function scenario({ app, page, host, untrusted, at, hostPort, untrustedPor
     const caption = tr.querySelector(".progress-caption");
     const bar = tr.querySelector('[role="progressbar"]');
     const box = bar.getBoundingClientRect();
+    // "Visible" means inside the part of the table its scroll box shows, not
+    // merely rendered: a cell scrolled out of view is in the DOM all the same.
+    const scroller = tr.closest(".scroll-x");
+    const view = scroller.getBoundingClientRect();
+    const inView = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.left >= view.left - 1 && r.right <= view.right + 1;
+    };
+    const status = [...tr.querySelectorAll("td")].find((td) => td.textContent.trim() === "Downloading");
     return {
       captionClipped: caption.scrollWidth > caption.clientWidth + 1,
       barWidth: box.width,
-      cancelVisible: !!tr.querySelector("button[aria-label^='Cancel the download']")?.getClientRects().length,
+      statusVisible: inView(status?.firstElementChild ?? status),
+      cancelVisible: inView(tr.querySelector("button[aria-label^='Cancel the download']")),
+      // For the record: how wide the table wants to be against what it has.
+      table: { scrollWidth: scroller.scrollWidth, clientWidth: scroller.clientWidth },
+      columns: [...tr.closest("table").querySelectorAll("thead th")].map((th) => Math.round(th.getBoundingClientRect().width)),
     };
   });
+  console.log(`  ${theme}: at 960×640 the table needs ${fit.table.scrollWidth}px of ${fit.table.clientWidth}px; columns ${fit.columns.join(", ")}`);
   check(!fit.captionClipped, T("at 960×640 the caption is not clipped"));
   check(fit.barWidth >= 60, T(`at 960×640 the bar keeps a readable width (${Math.round(fit.barWidth)}px)`));
-  check(fit.cancelVisible, T("at 960×640 Cancel is still in the row"));
+  check(fit.statusVisible, T("at 960×640 the Downloading status is on screen, not scrolled out of view"));
+  check(fit.cancelVisible, T("at 960×640 Cancel is on screen, not scrolled out of view"));
   await shoot("downloading-960x640");
   await resizeMain(app, 1440, 900);
 
