@@ -4,6 +4,19 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- rustls 0.23.43 → **0.23.46**. It fixes RUSTSEC-2026-0285 /
+  GHSA-2mjx-qc3c-rqvc (moderate: TLS 1.3 handshake messages accepted across
+  encryption levels, fixed in 0.23.45). It also fixes the four advisories
+  published against 0.23.45 (RUSTSEC-2026-0346, -0347, -0348, -0349). Three
+  of those need features this build does not use (Brotli certificate
+  compression, ECH, a custom session store). The fourth, -0349, can make a
+  later connection to the same host use a classical key exchange instead of a
+  hybrid one, and it applies to the default client, which keeps resumption
+  on. Nothing else in `Cargo.lock` moved, and the workspace now requires
+  0.23.46.
+
 ## [0.8.1] - 2026-10-10
 
 This patch release brings the router's **Jev Settings into the desktop
