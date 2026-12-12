@@ -661,3 +661,116 @@ async fn a_loopback_bind_config_round_trips() {
     assert_eq!(read["hosts"][0], "127.0.0.1");
     assert_eq!(read["port"], 11434);
 }
+
+/// A download is listed with what it is fetching, named so a link's token can
+/// never reach the job list.
+///
+/// The link points at a closed loopback port, so the job fails at once and
+/// nothing is fetched; what is checked is the job as it is described.
+#[tokio::test]
+async fn a_download_job_names_its_model_without_its_link() {
+    ensure_provider();
+    let (_dir, state, _id) = gateway_with_a_model("jobsubj").await;
+    let server = Server::start(Arc::clone(&state)).await;
+
+    let (status, body) = server
+        .post(
+            "/api/v1/models/download",
+            serde_json::json!({
+                "url": "https://127.0.0.1:9/o/r/Tiny-Q4_K_M.gguf?token=sekrit-token",
+                "alias": "Tiny"
+            }),
+        )
+        .await;
+    assert_eq!(status, 202, "{body}");
+    let job = body["job"].as_u64().expect("a job id");
+
+    let (status, body) = server.get(&format!("/api/v1/jobs/{job}")).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["kind"], "download", "{body}");
+    assert_eq!(body["subject"]["source"], "link", "{body}");
+    assert_eq!(body["subject"]["name"], "Tiny-Q4_K_M.gguf", "{body}");
+    assert_eq!(body["subject"]["alias"], "Tiny", "{body}");
+
+    // The subject itself carries neither the token nor the link. (Only the
+    // subject: a failed transfer's own error text is the downloader's, and is
+    // not what this change describes.)
+    let subject = body["subject"].to_string();
+    assert!(
+        !subject.contains("sekrit-token"),
+        "the token leaked: {subject}"
+    );
+    assert!(!subject.contains("127.0.0.1"), "the link leaked: {subject}");
+
+    let (status, listing) = server.get("/api/v1/jobs").await;
+    assert_eq!(status, 200, "{listing}");
+    let listed = listing["data"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .find(|row| row["id"] == job)
+        .expect("the job is listed");
+    assert_eq!(listed["subject"], body["subject"], "{listing}");
+}
+
+/// Cancelling: a running download is told to stop; a finished job, a job that
+/// is not an install, and a job that does not exist are each refused with
+/// their own code.
+#[tokio::test]
+async fn only_a_running_install_can_be_cancelled() {
+    use lightweight_gateway::jobs::{JobKind, JobState, Subject};
+
+    let (_dir, state, _id) = gateway_with_a_model("jobcancel").await;
+    let server = Server::start(Arc::clone(&state)).await;
+    let shutdown = state.shutdown_token();
+
+    // Started directly, so the test controls when it finishes and no transfer
+    // is ever attempted.
+    let download = state.jobs().start_about(
+        JobKind::Download,
+        Some(Subject {
+            source: "pinned",
+            name: "smollm2-135m-instruct-q4_k_m".into(),
+            alias: None,
+        }),
+        &shutdown,
+    );
+    let token = download.cancel_token();
+    let id = download.id.get();
+
+    let (status, body) = server
+        .post(&format!("/api/v1/jobs/{id}/cancel"), serde_json::json!({}))
+        .await;
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["id"], id, "{body}");
+    assert!(token.is_cancelled(), "the work was never told to stop");
+    assert!(
+        !shutdown.is_cancelled(),
+        "cancelling one job must not stop the gateway"
+    );
+
+    // The work notices and settles; a second request is then too late.
+    download.set(JobState::Cancelled);
+    let (status, body) = server
+        .post(&format!("/api/v1/jobs/{id}/cancel"), serde_json::json!({}))
+        .await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"]["code"], "job_finished", "{body}");
+
+    let load = state.jobs().start(JobKind::Load, &shutdown);
+    let (status, body) = server
+        .post(
+            &format!("/api/v1/jobs/{}/cancel", load.id.get()),
+            serde_json::json!({}),
+        )
+        .await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"]["code"], "job_not_cancellable", "{body}");
+    assert!(!load.cancel_token().is_cancelled(), "a load was cancelled");
+
+    let (status, body) = server
+        .post("/api/v1/jobs/999999999/cancel", serde_json::json!({}))
+        .await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["error"]["code"], "unknown_job", "{body}");
+}

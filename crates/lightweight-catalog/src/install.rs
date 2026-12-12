@@ -72,6 +72,18 @@ pub enum AddModel {
     },
 }
 
+impl AddModel {
+    /// A name for the model this asks for, safe to show anywhere: the pinned
+    /// id, or the file name a link's model will be saved under. Never the link
+    /// itself, whose query string can carry a token.
+    pub fn display_name(&self) -> String {
+        match self {
+            Self::Pinned { id } => id.clone(),
+            Self::Link { url, .. } => file_name_from_url(url),
+        }
+    }
+}
+
 /// Adds models to the catalog.
 #[derive(Debug)]
 pub struct Installer {
@@ -548,6 +560,19 @@ fn host_of(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_display_name_never_carries_the_link_or_its_token() {
+        let link = AddModel::Link {
+            url: "https://user:pw@example.com/o/r/Model-Q4_K_M.gguf?token=secret#x".into(),
+            sha256: None,
+        };
+        assert_eq!(link.display_name(), "Model-Q4_K_M.gguf");
+        let pinned = AddModel::Pinned {
+            id: "smollm2-135m-instruct-q4_k_m".into(),
+        };
+        assert_eq!(pinned.display_name(), "smollm2-135m-instruct-q4_k_m");
+    }
 
     #[test]
     fn a_file_name_is_taken_from_the_link_but_never_trusted() {
