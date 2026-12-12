@@ -16,6 +16,10 @@ All notable changes to this project are documented in this file.
   crate's own dependency moves (zstd 0.14, lzma-rust2 0.22, ppmd-rust 1.6,
   typed-path 0.12.4, constant_time_eq 0.6, and a new pure-Rust `nix`). Nothing
   else moved.
+- Electron 43.5.1 → **43.9.2**, the newest release of the 43 line the app
+  already uses. It fixes GHSA-jr5w-w6x2-84p9 (high: compromised eMudhra
+  intermediate certificates, fixed in 43.8.1). Only Electron moved in the
+  desktop lockfile.
 
 ## [0.8.1] - 2026-10-10
 
