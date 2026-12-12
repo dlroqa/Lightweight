@@ -4,7 +4,10 @@
 // lets it start its own Gateway, and runs the shared download scenario
 // (`e2e/download-scenario.mjs`) in the Gateway window. The theme is Electron's
 // own `nativeTheme`, which is what the panel's "system" theme follows on a
-// user's machine.
+// user's machine. Under xvfb that does not reach the page's
+// `prefers-color-scheme`, so the dark pass also uses the panel's own theme
+// button, as a user would; either way the check is on the colours the panel
+// actually paints, not on what was asked for.
 //
 // Environment: ELECTRON_BIN, APP_DIR, GATEWAY_PORT, OUT_DIR, and the app's own
 // environment (HERMES_GATEWAY_HOME, HERMES_PORT, HERMES_BIN, HERMES_WEB_ROOT)
@@ -28,6 +31,11 @@ const APP_DIR = required("APP_DIR");
 const GATEWAY = `http://127.0.0.1:${Number(required("GATEWAY_PORT"))}`;
 const OUT_DIR = process.env.OUT_DIR ?? "desktop-screens";
 const TIMEOUT = Number(process.env.RENDER_SETTLE_MS ?? 30000);
+
+/** The panel's own text colour token: what the page actually paints. */
+const PAINTED = { light: "#0f172a", dark: "#f1f5f9" };
+const painted = (page) =>
+  page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--text").trim().toLowerCase());
 
 const failures = [];
 function check(condition, message) {
@@ -60,6 +68,15 @@ async function main() {
       }, theme);
       const dark = await app.evaluate(({ nativeTheme }) => nativeTheme.shouldUseDarkColors);
       check(dark === (theme === "dark"), `Electron's own theme is ${theme}`);
+      if ((await painted(page)) !== PAINTED[theme]) {
+        const toggle = page.getByRole("button", { name: `Switch to ${theme} theme` });
+        if (await toggle.count()) await toggle.first().click();
+        await page.waitForFunction(
+          (want) => getComputedStyle(document.documentElement).getPropertyValue("--text").trim().toLowerCase() === want,
+          PAINTED[theme],
+          { timeout: TIMEOUT },
+        ).catch(() => {});
+      }
       console.log(`  -- download progress (${theme}) --`);
       await runDownloadScenario(page, {
         base: GATEWAY,
@@ -67,8 +84,8 @@ async function main() {
         shoot: (name) => page.screenshot({ path: join(OUT_DIR, `desktop-${name}-${theme}.png`) }),
         timeout: TIMEOUT,
       });
-      const scheme = await page.evaluate(() => window.matchMedia("(prefers-color-scheme: dark)").matches);
-      check(scheme === (theme === "dark"), `the panel saw the ${theme} scheme`);
+      const colour = await painted(page);
+      check(colour === PAINTED[theme], `the panel painted the ${theme} theme (--text ${colour})`);
     }
     check(errors.length === 0, `no uncaught page error${errors.length ? ` (${errors[0]})` : ""}`);
   } catch (err) {

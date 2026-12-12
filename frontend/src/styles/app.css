@@ -748,6 +748,11 @@ textarea {
   background: var(--series-3);
 }
 
+/* Not started: an empty track. A band would claim work that is not happening. */
+.progress--queued .progress__fill {
+  display: none;
+}
+
 .progress--cancelling .progress__fill {
   background: var(--warn);
 }
