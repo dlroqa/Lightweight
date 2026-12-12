@@ -82,7 +82,7 @@ futures-util = { version = "0.3.34", default-features = false, features = ["std"
 # `axum` 0.8 brings hyper and tower; no build scripts, no cmake, no OpenSSL.
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "query", "matched-path", "original-uri", "tracing"] }
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls-no-provider", "http2", "charset", "json", "stream"] }
-rustls = { version = "0.23.43", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 
 # --- bytes ---
 # Already in the tree via reqwest/hyper; named explicitly because the upstream
