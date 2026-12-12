@@ -109,10 +109,17 @@ pub async fn fetch(
     // Never `err.to_string()`: reqwest appends the whole URL, token and
     // credentials included, and this message reaches the job, the panel and
     // the log.
-    let response = get.send().await.map_err(|err| DownloadError::Failed {
-        what: request.what.to_owned(),
-        reason: crate::describe_request_error(err),
-    })?;
+    //
+    // Raced against the cancel token: a host that accepts the connection and
+    // then never answers would otherwise hold a cancelled job open forever.
+    let response = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(DownloadError::Cancelled),
+        sent = get.send() => sent.map_err(|err| DownloadError::Failed {
+            what: request.what.to_owned(),
+            reason: crate::describe_request_error(err),
+        })?,
+    };
 
     // A server that ignores the range header answers 200 with the whole file.
     // Appending that to our prefix would corrupt it, so start over.
@@ -148,12 +155,25 @@ pub async fn fetch(
         .map_err(|err| map_io("opening the download file", err))?;
 
     let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        if cancel.is_cancelled() {
+    loop {
+        // The next chunk, or the cancel, whichever comes first. Checking the
+        // token only once a chunk had arrived meant a stalled transfer — the
+        // case a person is most likely to cancel — could not be cancelled
+        // until the host sent more bytes, which it might never do. A chunk is
+        // written whole or not at all: the race is only over *waiting* for it.
+        let next = tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            next = stream.next() => Some(next),
+        };
+        let Some(next) = next else {
             // The partial file is left in place on purpose: the next attempt
             // resumes from it.
             return Err(DownloadError::Cancelled);
-        }
+        };
+        let Some(chunk) = next else {
+            break;
+        };
         let chunk = chunk.map_err(|err| DownloadError::Failed {
             what: request.what.to_owned(),
             reason: crate::describe_request_error(err),
@@ -489,6 +509,58 @@ mod tests {
         }
         // Still says what went wrong.
         assert!(text.contains("error sending request"), "{text}");
+    }
+
+    /// A host that accepts the connection and then says nothing can still be
+    /// cancelled. Before the cancel token was raced against the wait, this
+    /// hung until the host spoke — forever, for this one — so the bound below
+    /// is what fails without the fix. Loopback only: no network is used.
+    #[tokio::test]
+    async fn a_stalled_transfer_can_be_cancelled() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        // Accept, then hold the socket open and never answer the handshake.
+        let silent = tokio::spawn(async move {
+            let held = listener.accept().await;
+            tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+            drop(held);
+        });
+
+        let temp = TempDir::new("stalled");
+        let destination = temp.0.join("out.bin");
+        let client = crate::client("test").expect("client");
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            trigger.cancel();
+        });
+
+        let url = format!("https://127.0.0.1:{port}/m.gguf");
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            fetch(
+                &client,
+                Fetch {
+                    url: &url,
+                    destination: &destination,
+                    expected_sha256: None,
+                    total_size: None,
+                    what: "the model",
+                },
+                &|_, _| {},
+                &cancel,
+            ),
+        )
+        .await
+        .expect("a cancelled fetch must return, not wait for a silent host");
+        silent.abort();
+
+        let err = outcome.expect_err("cancelled");
+        assert_eq!(err.code(), "cancelled", "{err}");
+        assert!(!destination.exists());
     }
 
     #[tokio::test]

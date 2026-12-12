@@ -9,6 +9,8 @@
 /e2e/screens
 /e2e/desktop-screens
 /e2e/desktop-downloads
+/e2e/desktop-real-downloads
+/e2e/desktop-real-host
 /fixtures/generated
 /runtime
 *.gguf

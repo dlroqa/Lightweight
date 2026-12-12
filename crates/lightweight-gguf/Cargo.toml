@@ -18,3 +18,9 @@ serde_json.workspace = true
 # Exposes the GGUF writer used to build test fixtures. Enabled automatically
 # for this crate's own tests; other crates opt in to reuse the generator.
 fixtures = []
+
+# The download end-to-end test's model fixture. Needs the writer, so it is
+# built only when the `fixtures` feature is on.
+[[example]]
+name = "write_fixture"
+required-features = ["fixtures"]

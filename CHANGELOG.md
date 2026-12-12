@@ -20,6 +20,24 @@ All notable changes to this project are documented in this file.
   this way.
 - Jobs for downloads and imports now carry a `subject`: the pinned id or the
   file name, never the link itself.
+- **Real-download tests for the desktop app.** A pull-request job
+  (`render panel / desktop real downloads`) starts downloads from the desktop
+  app's Models page and lets the Gateway's own downloader fetch a small GGUF
+  over HTTPS from a host the test controls on the runner. It checks the table
+  against the job API for progress, an unknown size, Preparing, cancel,
+  resume, an interrupted transfer, a digest mismatch, an untrusted
+  certificate, one install at a time and the installed row, in light and dark.
+  A separate `model download smoke` workflow (manual, weekly, and on changes to
+  itself) downloads a revision-pinned SmolLM2-135M from Hugging Face the same
+  way and reports what it actually observed.
+
+### Fixed
+
+- **A stalled download could not be cancelled.** Cancel was only noticed when
+  the next chunk arrived, so a host that stopped sending, or never answered,
+  held the job in Cancelling indefinitely. The wait for the response and for
+  each chunk is now raced against the cancel; the partial file is still kept
+  for a resume.
 
 ### Security
 

@@ -201,3 +201,62 @@ jobs:
           path: e2e/desktop-downloads/
           if-no-files-found: error
           retention-days: 14
+
+  # Real downloads in the real desktop app: nothing scripted. The Gateway's own
+  # downloader fetches a small valid GGUF over HTTPS from a host the test runs
+  # on this runner and controls byte by byte, and the Models page is checked
+  # against the job API at each step — progress, an unknown size, Preparing,
+  # cancel (also of a stalled transfer), resume, an interrupted transfer, a
+  # digest mismatch, an untrusted certificate, one install at a time, and the
+  # installed row — light and dark. The host is trusted through this run's own
+  # CA (SSL_CERT_FILE for the Gateway only); verification stays on, and a host
+  # signed by another CA must be refused. No external network is used.
+  desktop-real-downloads:
+    name: desktop real downloads (controlled host)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the pinned toolchain
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: render-desktop
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            apps/desktop/package-lock.json
+            e2e/package-lock.json
+
+      - run: npm ci --prefix frontend
+      - run: npm ci --prefix apps/desktop
+      - run: npm ci --prefix e2e
+
+      # As the other desktop jobs: the app needs Chromium's sandbox and a display.
+      - name: Download real models in the desktop app
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          xvfb-run --auto-servernum bash ./scripts/render-desktop-real-downloads.sh
+
+      # Always: the screenshots of every state, the app's log and observed.json
+      # (each request the host served and every stage the job API and the table
+      # showed) are what a red run is diagnosed from. No credentials are
+      # involved; the link's stand-in token is checked never to reach the log.
+      - name: Upload the real-download screens and observations
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-real-download-screens
+          path: e2e/desktop-real-downloads/
+          if-no-files-found: error
+          retention-days: 14
