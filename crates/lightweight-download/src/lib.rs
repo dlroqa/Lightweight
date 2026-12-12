@@ -17,10 +17,12 @@
 
 mod error;
 mod fetch;
+mod redact;
 mod tls;
 
 pub use error::DownloadError;
 pub use fetch::{Fetch, Fetched, ProgressSink, fetch, hash_file, partial_path};
+pub use redact::{describe_request_error, redact_url};
 pub use tls::ensure_provider;
 
 /// An HTTP client with the crypto provider installed and a user agent set.
