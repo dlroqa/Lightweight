@@ -10,6 +10,8 @@
 import { mkdir } from "node:fs/promises";
 import { chromium } from "playwright";
 
+import { runDownloadScenario } from "./download-scenario.mjs";
+
 const BASE = (process.env.PANEL_BASE ?? "http://127.0.0.1:11434").replace(/\/+$/, "");
 const OUT_DIR = process.env.OUT_DIR ?? "screens";
 const SETTLE_MS = Number(process.env.RENDER_SETTLE_MS ?? 15000);
@@ -131,6 +133,38 @@ async function main() {
   }
 
   await context.close();
+
+  // Download progress in the Models table, in both themes. A fresh context per
+  // theme, so each one paints from first load as a user with that OS theme sees it.
+  for (const theme of ["light", "dark"]) {
+    const themed = await browser.newContext({
+      viewport: { width: 1440, height: 900 },
+      colorScheme: theme,
+      deviceScaleFactor: 2,
+    });
+    const page = await themed.newPage();
+    const errors = [];
+    page.on("pageerror", (err) => errors.push(String(err)));
+    console.log(`  -- download progress (${theme}) --`);
+    try {
+      await runDownloadScenario(page, {
+        base: BASE,
+        check: (ok, message) => {
+          console.log(`  [${ok ? "ok" : "FAIL"}] ${message}`);
+          if (!ok) failures.push(`downloads (${theme}): ${message}`);
+        },
+        shoot: (name) => page.screenshot({ path: `${OUT_DIR}/${name}-${theme}.png`, fullPage: true }),
+        timeout: SETTLE_MS,
+      });
+    } catch (err) {
+      failures.push(`downloads (${theme}): ${err instanceof Error ? err.message : String(err)}`);
+      console.log(`  [FAIL] download progress (${theme}) — ${err}`);
+      await page.screenshot({ path: `${OUT_DIR}/models-downloads-failure-${theme}.png`, fullPage: true }).catch(() => {});
+    }
+    if (errors.length) failures.push(`downloads (${theme}): uncaught page error — ${errors[0]}`);
+    await themed.close();
+  }
+
   await browser.close();
 
   console.log(`\nScreenshots written to ${OUT_DIR}/`);

@@ -45,6 +45,22 @@ All notable changes to this project are documented in this file.
   and the turbo-stream deserializer; the panel uses neither. Only the two
   packages moved in `frontend/package-lock.json`, plus the dev-only marks that
   follow from react-router's new optional peer on `@types/react`.
+### Added
+
+- **Download progress in the Models table.** A model being downloaded or
+  imported now appears in the Models table at once, as a row of its own, with
+  its status (Queued, Preparing, Downloading, Verifying, Adding) and a progress
+  bar showing the real bytes and percentage. A download whose size is unknown
+  gets an indeterminate bar that says so. Several downloads each get their own
+  row. A finished download stays until the catalog lists the model, then gives
+  way to the installed row. A failed one keeps the gateway's message and remedy
+  until dismissed, and a pinned one can be downloaded again from the row.
+- **Cancelling a download or an import**, from its row, or with
+  `POST /api/v1/jobs/{id}/cancel`. A cancelled download keeps its partial file,
+  so downloading it again resumes. Loads and benchmarks cannot be cancelled
+  this way.
+- Jobs for downloads and imports now carry a `subject`: the pinned id or the
+  file name, never the link itself.
 
 ## [0.8.1] - 2026-10-10
 

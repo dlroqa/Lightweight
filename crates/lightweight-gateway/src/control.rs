@@ -24,7 +24,7 @@ use serde_json::json;
 use tokio::sync::broadcast;
 
 use crate::catalog::Catalog;
-use crate::jobs::{Job, JobKind, JobState};
+use crate::jobs::{Job, JobKind, JobState, Subject};
 use crate::manager::{self, LoadOptions, ManagerError, ModelManager};
 use crate::routes::authorize;
 use crate::state::GatewayState;
@@ -208,9 +208,17 @@ pub async fn download(
         Err(err) => return error_response(&err),
     };
 
+    let subject = Subject {
+        source: match &request {
+            AddModel::Pinned { .. } => "pinned",
+            AddModel::Link { .. } => "link",
+        },
+        name: request.display_name(),
+        alias: alias.clone(),
+    };
     let job = state
         .jobs()
-        .start(JobKind::Download, &state.shutdown_token());
+        .start_about(JobKind::Download, Some(subject), &state.shutdown_token());
     let background = Arc::clone(&job);
     let manager = Arc::clone(manager);
     let catalog = Arc::clone(&state.catalog);
@@ -256,7 +264,19 @@ pub async fn import(
         Err(err) => return error_response(&err),
     };
 
-    let job = state.jobs().start(JobKind::Import, &state.shutdown_token());
+    // Named by the file name only: the rest of the path is this machine's
+    // layout, which the job list has no need to publish.
+    let subject = Subject {
+        source: "file",
+        name: body.path.file_name().map_or_else(
+            || "model.gguf".to_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        ),
+        alias: alias.clone(),
+    };
+    let job = state
+        .jobs()
+        .start_about(JobKind::Import, Some(subject), &state.shutdown_token());
     let background = Arc::clone(&job);
     let manager = Arc::clone(manager);
     let catalog = Arc::clone(&state.catalog);
@@ -1210,6 +1230,47 @@ pub async fn job(
     }
 }
 
+/// `POST /api/v1/jobs/{id}/cancel` — stop a download or an import.
+///
+/// A request, not a verdict: the job is told to stop and reaches `cancelled`
+/// at its next check, which for a transfer is the next chunk. A download's
+/// partial file stays where it is, so asking for the same model again resumes
+/// it. Only installs can be cancelled here. A load or a benchmark stopped
+/// halfway would leave the engine in a state nobody chose, so those are
+/// refused rather than half-honoured.
+pub async fn cancel_job(
+    State(state): State<Arc<GatewayState>>,
+    Path(id): Path<u64>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(refusal) = authorize(&state, &headers) {
+        return refusal;
+    }
+    let Some(job) = state.jobs().get(id) else {
+        return error_json(
+            StatusCode::NOT_FOUND,
+            "unknown_job",
+            &format!("no job {id}"),
+        );
+    };
+    if !matches!(job.kind, JobKind::Download | JobKind::Import) {
+        return error_json(
+            StatusCode::CONFLICT,
+            "job_not_cancellable",
+            "Only a download or an import can be cancelled.",
+        );
+    }
+    if job.state().is_terminal() {
+        return error_json(
+            StatusCode::CONFLICT,
+            "job_finished",
+            &format!("Job {id} has already finished."),
+        );
+    }
+    job.cancel();
+    (StatusCode::ACCEPTED, axum::Json(describe_job(&job))).into_response()
+}
+
 /// `GET /api/v1/jobs/{id}/events` — progress as server-sent events.
 ///
 /// The stream ends when the job does, so a client can simply read to the end
@@ -1346,12 +1407,18 @@ fn sse_frame(state: &JobState) -> axum::body::Bytes {
 }
 
 fn describe_job(job: &Arc<Job>) -> serde_json::Value {
-    json!({
+    let mut body = json!({
         "id": job.id.get(),
         "kind": job.kind,
         "started_at": job.started_at,
         "status": job.state(),
-    })
+    });
+    // Only when there is one, so a job that never had a subject is described
+    // exactly as it was before subjects existed.
+    if let Some(subject) = &job.subject {
+        body["subject"] = json!(subject);
+    }
+    body
 }
 
 /// 202 with the job to watch.

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Download, HardDriveDownload, MoreVertical, RefreshCw } from "lucide-react";
 
 import { api, ApiError, followJob } from "../api/client";
@@ -9,9 +9,74 @@ import { Card } from "../components/Card";
 import { Empty, ErrorState, Loading, Pill, Row } from "../components/Bits";
 import { TopBar } from "../components/Shell";
 import { usePoll } from "../hooks/usePoll";
+import { DownloadRow } from "./downloads/DownloadRow";
+import {
+  activePinned,
+  awaitingCatalog,
+  isInstallJob,
+  isRunning,
+  pendingRows,
+  type PendingRow,
+} from "./downloads/downloadModel";
+
+/** Where dismissed download outcomes are remembered for this window. */
+const DISMISSED_KEY = "hermes.models.dismissed-jobs";
+
+function readDismissed(): Set<number> {
+  try {
+    const raw = window.sessionStorage.getItem(DISMISSED_KEY);
+    const ids: unknown = raw ? JSON.parse(raw) : [];
+    return new Set(Array.isArray(ids) ? ids.filter((id): id is number => typeof id === "number") : []);
+  } catch {
+    return new Set();
+  }
+}
 
 export function Models() {
   const models = usePoll(api.models, 4000);
+  // Downloads and imports in flight. Polled every second while one is running
+  // (the gateway reports at most one update per whole percent, so this is
+  // every update a person could see), and at the list's own pace otherwise.
+  const [watching, setWatching] = useState(false);
+  const jobs = usePoll(api.jobs, watching ? 1000 : 4000);
+  const seen = useRef(new Set<number>());
+  const [cancelling, setCancelling] = useState<Set<number>>(() => new Set());
+  const [dismissed, setDismissed] = useState<Set<number>>(readDismissed);
+  const installed = useMemo(
+    () => new Set((models.data ?? []).map((model) => model.id)),
+    [models.data],
+  );
+  const jobList = jobs.data ?? [];
+  for (const job of jobList) {
+    if (isInstallJob(job) && isRunning(job)) seen.current.add(job.id);
+  }
+  const pending = pendingRows(jobList, {
+    installed,
+    seen: seen.current,
+    dismissed,
+    cancelling,
+    now: Date.now(),
+  });
+  const downloadingPinned = activePinned(jobList);
+  const anyRunning = jobList.some((job) => isInstallJob(job) && isRunning(job));
+  const catching = awaitingCatalog(jobList, installed);
+  useEffect(() => setWatching(anyRunning || catching), [anyRunning, catching]);
+  // A finished download is reconciled with the catalog: the listing is asked
+  // again until it holds the new model, and the pending row then gives way to
+  // the installed one.
+  const refreshModels = models.refresh;
+  useEffect(() => {
+    if (catching) refreshModels();
+  }, [catching, jobs.data, refreshModels]);
+  // A cancel is "cancelling" only until the job settles.
+  useEffect(() => {
+    setCancelling((current) => {
+      const still = new Set([...current].filter((id) => jobList.some((job) => job.id === id && isRunning(job))));
+      return still.size === current.size ? current : still;
+    });
+    // Keyed on the response itself: jobList is derived from it.
+  }, [jobs.data]);
+
   const [selected, setSelected] = useState<string | null>(null);
   const [detail, setDetail] = useState<ModelDetail | null>(null);
   const [detailError, setDetailError] = useState<ApiError | null>(null);
@@ -62,6 +127,53 @@ export function Models() {
   // A different model is a different set of choices; carrying the last one over
   // would price a context this model may not support.
   useEffect(() => setWanted({}), [selected]);
+
+  const refreshJobs = jobs.refresh;
+  const cancelJob = useCallback(
+    async (id: number) => {
+      setCancelling((current) => new Set(current).add(id));
+      try {
+        await api.cancelJob(id);
+      } catch (cause) {
+        setCancelling((current) => {
+          const next = new Set(current);
+          next.delete(id);
+          return next;
+        });
+        // A job that finished first is not a failure worth showing.
+        if (!(cause instanceof ApiError && cause.code === "job_finished")) {
+          setFailure(cause instanceof ApiError ? cause : new ApiError(0, "unexpected", String(cause), []));
+        }
+      }
+      refreshJobs();
+    },
+    [refreshJobs],
+  );
+
+  const dismissJob = useCallback((id: number) => {
+    setDismissed((current) => {
+      const next = new Set(current).add(id);
+      try {
+        window.sessionStorage.setItem(DISMISSED_KEY, JSON.stringify([...next]));
+      } catch {
+        // Storage is a convenience: without it, a dismissal lasts until reload.
+      }
+      return next;
+    });
+  }, []);
+
+  const retryPinned = useCallback(
+    async (row: PendingRow) => {
+      try {
+        await api.downloadModel({ id: row.name, alias: row.alias });
+        dismissJob(row.job);
+      } catch (cause) {
+        setFailure(cause instanceof ApiError ? cause : new ApiError(0, "unexpected", String(cause), []));
+      }
+      refreshJobs();
+    },
+    [dismissJob, refreshJobs],
+  );
 
   async function act(work: () => Promise<unknown>) {
     setBusy(true);
@@ -119,14 +231,23 @@ export function Models() {
             <ErrorState error={failure} />
           </div>
         )}
-        {adding && <AddModel onDone={() => { setAdding(false); models.refresh(); }} />}
+        {adding && (
+          <AddModel
+            downloading={downloadingPinned}
+            onDone={() => {
+              setAdding(false);
+              models.refresh();
+              jobs.refresh();
+            }}
+          />
+        )}
 
         <Card flush>
           {models.loading && !models.data ? (
             <Loading what="models" />
           ) : models.error ? (
             <ErrorState error={models.error} onRetry={models.refresh} />
-          ) : (models.data?.length ?? 0) === 0 ? (
+          ) : (models.data?.length ?? 0) === 0 && pending.length === 0 ? (
             <Empty
               title="No models installed"
               hint="Add one from the pinned list, paste a direct .gguf link, or import a file already on this machine."
@@ -147,6 +268,15 @@ export function Models() {
                   </tr>
                 </thead>
                 <tbody>
+                  {pending.map((row) => (
+                    <DownloadRow
+                      key={`job-${row.job}`}
+                      row={row}
+                      onCancel={(id) => void cancelJob(id)}
+                      onDismiss={dismissJob}
+                      onRetry={(retry) => void retryPinned(retry)}
+                    />
+                  ))}
                   {models.data?.map((model) => (
                     <ModelRow
                       key={model.id}
@@ -835,7 +965,14 @@ function AliasEditor({
 }
 
 /** Adding a model: the pinned list, a direct link, or a file already here. */
-function AddModel({ onDone }: { onDone: () => void }) {
+function AddModel({
+  onDone,
+  downloading,
+}: {
+  onDone: () => void;
+  /** Pinned ids already downloading, so none is offered twice. */
+  downloading: ReadonlySet<string>;
+}) {
   const pinned = usePoll<PinnedModel[]>(api.catalog, 0);
   const [url, setUrl] = useState("");
   const [sha256, setSha256] = useState("");
@@ -853,7 +990,7 @@ function AddModel({ onDone }: { onDone: () => void }) {
     setFailure(null);
     try {
       const job = await work();
-      setStarted(`${what} started as job ${job.job}. Progress is on the Logs screen.`);
+      setStarted(`${what} started as job ${job.job}. Its progress is shown in the models table.`);
       setAlias("");
       onDone();
     } catch (cause) {
@@ -909,6 +1046,10 @@ function AddModel({ onDone }: { onDone: () => void }) {
                   <td style={{ textAlign: "right" }}>
                     {model.installed ? (
                       <Pill tone="ok">Installed</Pill>
+                    ) : downloading.has(model.id) ? (
+                      <Pill tone="accent" dot>
+                        Downloading
+                      </Pill>
                     ) : (
                       <button
                         type="button"

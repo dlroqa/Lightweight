@@ -308,6 +308,7 @@ curl -X POST 127.0.0.1:8737/api/v1/models/<id>/load -d '{"ctx":8192}'
 curl -X POST 127.0.0.1:8737/api/v1/models/unload
 curl -X PATCH 127.0.0.1:8737/api/v1/models/<id> -d '{"alias":"Coder"}'   # null clears it
 curl -N   127.0.0.1:8737/api/v1/jobs/<n>/events   # progress, as SSE
+curl -X POST 127.0.0.1:8737/api/v1/jobs/<n>/cancel   # stop a download or an import
 ```
 
 Loading and downloading return a job immediately rather than holding the socket

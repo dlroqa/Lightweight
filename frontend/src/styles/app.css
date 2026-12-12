@@ -704,6 +704,109 @@ textarea {
   overflow-x: auto;
 }
 
+/* ------------------------------------------------- pending model rows --- */
+
+/* A model on its way into the catalog. A rule in the row's own tone on its
+   leading edge says "not installed yet" without relying on colour alone: the
+   status pill says it in words. */
+.pending-row td:first-child {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.pending-row--failed td:first-child {
+  box-shadow: inset 3px 0 0 var(--danger);
+}
+
+.pending-row--cancelled td:first-child,
+.pending-row--queued td:first-child {
+  box-shadow: inset 3px 0 0 var(--text-faint);
+}
+
+.progress {
+  position: relative;
+  height: 8px;
+  min-width: 160px;
+  border-radius: 999px;
+  background: var(--neutral-soft);
+  overflow: hidden;
+}
+
+/* Grown with a transform, not a width, so an update never lays the table
+   out again. */
+.progress__fill {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--accent);
+  transform-origin: left center;
+  transition: transform 400ms ease-out;
+}
+
+.progress--verifying .progress__fill,
+.progress--reading .progress__fill,
+.progress--finishing .progress__fill {
+  background: var(--series-3);
+}
+
+/* Not started: an empty track. A band would claim work that is not happening. */
+.progress--queued .progress__fill {
+  display: none;
+}
+
+.progress--cancelling .progress__fill {
+  background: var(--warn);
+}
+
+/* No total: a band that travels, never a bar that pretends to know. */
+.progress--indeterminate .progress__fill {
+  right: auto;
+  width: 34%;
+  animation: progress-travel 1.3s ease-in-out infinite;
+}
+
+@keyframes progress-travel {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.progress-caption {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.progress-caption--danger {
+  color: var(--danger);
+}
+
+.progress-caption__remedy {
+  color: var(--text-muted);
+}
+
+/* With reduced motion the global rule would stop the band at the end of one
+   pass; a still, striped band says "in progress, size unknown" instead. */
+@media (prefers-reduced-motion: reduce) {
+  .progress--indeterminate .progress__fill {
+    width: 100%;
+    animation: none;
+    transform: none;
+    opacity: 0.55;
+    background: repeating-linear-gradient(
+      -45deg,
+      var(--accent) 0 6px,
+      transparent 6px 12px
+    );
+  }
+}
+
 /* --------------------------------------------------------------- state --- */
 
 .empty {

@@ -152,3 +152,52 @@ jobs:
           path: e2e/desktop-screens/
           if-no-files-found: error
           retention-days: 14
+
+  # Download progress in the real desktop app's main window, light and dark.
+  # Its own job, beside the Router one, so the two run at once and the release
+  # gate's script (render-desktop.sh) is left exactly as it is.
+  desktop-downloads:
+    name: desktop download progress
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the pinned toolchain
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: render-desktop
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            apps/desktop/package-lock.json
+            e2e/package-lock.json
+
+      - run: npm ci --prefix frontend
+      - run: npm ci --prefix apps/desktop
+      - run: npm ci --prefix e2e
+
+      # As the Router job: the app needs Chromium's sandbox and a display.
+      - name: Render download progress in the desktop app
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          xvfb-run --auto-servernum bash ./scripts/render-desktop-downloads.sh
+
+      - name: Upload the desktop download screens
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-download-screens
+          path: e2e/desktop-downloads/
+          if-no-files-found: error
+          retention-days: 14
