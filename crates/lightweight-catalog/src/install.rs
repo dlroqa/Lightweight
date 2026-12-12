@@ -545,16 +545,19 @@ fn file_name_from_url(url: &str) -> String {
 /// What gets stored in the catalog file. A link can carry a token, and the
 /// catalog is a file a user might reasonably paste into a bug report.
 fn strip_query(url: &str) -> String {
-    url.split(['?', '#']).next().unwrap_or(url).to_owned()
+    // Credentials too: `https://user:password@host/…` would otherwise be
+    // written into the catalog file as they were typed.
+    lightweight_download::redact_url(url)
 }
 
 /// The host part of a URL, for logging.
 fn host_of(url: &str) -> String {
-    url.strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .and_then(|rest| rest.split('/').next())
-        .unwrap_or("unknown")
-        .to_owned()
+    // Parsed rather than split on `/`, which kept `user:password@` in front
+    // of the host and so wrote credentials into the log.
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".to_owned())
 }
 
 #[cfg(test)]
@@ -617,6 +620,13 @@ mod tests {
             "huggingface.co"
         );
         assert_eq!(host_of("nonsense"), "unknown");
+    }
+
+    #[test]
+    fn credentials_never_reach_the_log_or_the_catalog_file() {
+        let link = "https://user:hunter2@example.com/o/m.gguf?token=sekrit";
+        assert_eq!(host_of(link), "example.com");
+        assert_eq!(strip_query(link), "https://example.com/o/m.gguf");
     }
 
     /// A file that exists no matter where the test is run from.

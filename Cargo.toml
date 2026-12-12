@@ -82,7 +82,7 @@ futures-util = { version = "0.3.34", default-features = false, features = ["std"
 # `axum` 0.8 brings hyper and tower; no build scripts, no cmake, no OpenSSL.
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "query", "matched-path", "original-uri", "tracing"] }
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls-no-provider", "http2", "charset", "json", "stream"] }
-rustls = { version = "0.23.43", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 
 # --- bytes ---
 # Already in the tree via reqwest/hyper; named explicitly because the upstream
@@ -94,7 +94,7 @@ sha2 = "0.11.0"
 hex = "0.4.3"
 tar = "0.4.46"
 flate2 = "1.1.9"          # defaults to the pure-Rust miniz_oxide backend
-zip = "8.6.0"
+zip = "9.0.5"
 
 # --- platform ---
 libc = "0.2.189"
