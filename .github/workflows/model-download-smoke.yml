@@ -8,7 +8,8 @@
 # — to the run summary and a JSON report.
 #
 # Not part of the pull-request gate: it depends on an external host. It runs on
-# demand, weekly, and on a pull request that changes the smoke test itself.
+# demand, weekly, and on a pull request that changes the smoke test itself or
+# the code that downloads and installs a model.
 # A host outage or rate limit fails the run with that reason; it is never
 # reported as a pass.
 #
@@ -23,11 +24,15 @@ on:
   schedule:
     # Mondays 06:17 UTC: off the hour, as GitHub asks of scheduled workflows.
     - cron: '17 6 * * 1'
+  # As engine-download.yml does for the engine: a change to the code that
+  # fetches and installs a model is proven against a real host before merge.
   pull_request:
     paths:
       - .github/workflows/model-download-smoke.yml
       - scripts/smoke-real-model-download.sh
       - e2e/desktop-real-host.mjs
+      - crates/lightweight-download/**
+      - crates/lightweight-catalog/src/install.rs
 
 permissions:
   contents: read

@@ -696,7 +696,7 @@ How this is tested, in three tiers that are kept apart on purpose:
   run and given to the Gateway as `SSL_CERT_FILE`; a host signed by another CA
   must be refused, which is what shows verification is still on.
 * **A real host** (`e2e/desktop-real-host.mjs`, the `model download smoke`
-  workflow: manual, weekly, and on changes to itself). A revision-pinned
+  workflow: manual, weekly, and on changes to itself or to the downloader). A revision-pinned
   SmolLM2-135M from Hugging Face, checked against its sha256. It records
   whether an intermediate state was *observed*; a fast transfer can finish
   between two polls, and that is reported, not counted as a pass.

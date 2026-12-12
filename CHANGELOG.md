@@ -28,7 +28,7 @@ All notable changes to this project are documented in this file.
   resume, an interrupted transfer, a digest mismatch, an untrusted
   certificate, one install at a time and the installed row, in light and dark.
   A separate `model download smoke` workflow (manual, weekly, and on changes to
-  itself) downloads a revision-pinned SmolLM2-135M from Hugging Face the same
+  itself or to the downloader) downloads a revision-pinned SmolLM2-135M from Hugging Face the same
   way and reports what it actually observed.
 
 ### Fixed
