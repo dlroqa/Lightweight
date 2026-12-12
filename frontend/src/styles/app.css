@@ -724,6 +724,15 @@ textarea {
   .table-fit .table th {
     letter-spacing: 0;
   }
+
+  /* Padding alone was not enough: an auto-layout table never makes a column
+     narrower than its longest unbreakable word, so one long model name pushed
+     the actions column out of view again (measured in CI: 664 px needed of
+     632). Letting the name column break inside a word, only when it must, is
+     what bounds the table by its headers, status and actions instead. */
+  .table-fit .table td:first-child {
+    overflow-wrap: anywhere;
+  }
 }
 
 /* ------------------------------------------------- pending model rows --- */
