@@ -172,6 +172,10 @@ def audit_npm(project: NpmProject, directory: Path) -> list[Finding]:
     return findings
 
 
+class NotFound(RuntimeError):
+    """The service answered 404: the record does not exist there."""
+
+
 def http_json(url: str, body: dict | None = None) -> dict:
     data = json.dumps(body).encode() if body is not None else None
     request = urllib.request.Request(
@@ -181,6 +185,13 @@ def http_json(url: str, body: dict | None = None) -> dict:
         try:
             with urllib.request.urlopen(request, timeout=60) as response:
                 return json.load(response)
+        except urllib.error.HTTPError as error:
+            # A 404 is an answer, not an outage: retrying cannot change it.
+            if error.code == 404:
+                raise NotFound(f"{url}: {error}") from error
+            if attempt == 3:
+                raise RuntimeError(f"{url}: {error}") from error
+            time.sleep(2**attempt * 2)
         except (urllib.error.URLError, TimeoutError) as error:
             if attempt == 3:
                 raise RuntimeError(f"{url}: {error}") from error
@@ -213,7 +224,14 @@ def osv_severity(record: dict) -> str:
         return label.lower()
     for alias in record.get("aliases", []):
         if alias.startswith("GHSA-"):
-            label = (http_json(f"https://api.osv.dev/v1/vulns/{alias}").get("database_specific") or {}).get("severity")
+            # An alias is only a hint at a severity label. One OSV does not
+            # know (a renamed or removed GHSA) gives no label; the advisory
+            # itself is still reported, rated from its own CVSS vector below.
+            try:
+                alias_record = http_json(f"https://api.osv.dev/v1/vulns/{alias}")
+            except NotFound:
+                continue
+            label = (alias_record.get("database_specific") or {}).get("severity")
             if label:
                 return label.lower()
     for severity in record.get("severity", []):

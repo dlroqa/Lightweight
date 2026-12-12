@@ -39,7 +39,9 @@ jobs:
     # Linux only: the panel is platform-independent, and a browser render on one
     # runner proves the seam between the gateway and the panel on all of them.
     # The check gate already runs on every platform.
-    runs-on: ubuntu-latest
+    # Pinned: Playwright 1.55 cannot install Chromium's system libraries on
+    # ubuntu-latest once that became 26.04.
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     defaults:
       run:
