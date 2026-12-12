@@ -4,6 +4,19 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- `zip` 8.6.0 → **9.0.5**, which `hermes` uses to unpack the engine archive it
+  downloads and a release update. It fixes GHSA-m665-v7pm-7grj /
+  RUSTSEC-2026-0548 (critical: two headers disagreeing about an entry, so a
+  check and the extraction can see different files) and the decoder DoS
+  GHSA-9hj8-73fh-9963. Five of the six advisories are about `zip`'s own
+  `extract()`, which this code never calls: it walks the entries itself,
+  through `enclosed_name` and its own `safe_join`. The update follows the
+  crate's own dependency moves (zstd 0.14, lzma-rust2 0.22, ppmd-rust 1.6,
+  typed-path 0.12.4, constant_time_eq 0.6, and a new pure-Rust `nix`). Nothing
+  else moved.
+
 ## [0.8.1] - 2026-10-10
 
 This patch release brings the router's **Jev Settings into the desktop
