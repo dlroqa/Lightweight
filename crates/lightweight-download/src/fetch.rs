@@ -106,9 +106,12 @@ pub async fn fetch(
         get = get.header(reqwest::header::RANGE, format!("bytes={resume_from}-"));
     }
 
+    // Never `err.to_string()`: reqwest appends the whole URL, token and
+    // credentials included, and this message reaches the job, the panel and
+    // the log.
     let response = get.send().await.map_err(|err| DownloadError::Failed {
         what: request.what.to_owned(),
-        reason: err.to_string(),
+        reason: crate::describe_request_error(err),
     })?;
 
     // A server that ignores the range header answers 200 with the whole file.
@@ -122,7 +125,7 @@ pub async fn fetch(
     if !response.status().is_success() {
         return Err(DownloadError::Failed {
             what: request.what.to_owned(),
-            reason: format!("{} returned HTTP {}", request.url, response.status()),
+            reason: status_failure(request.url, response.status()),
         });
     }
 
@@ -153,7 +156,7 @@ pub async fn fetch(
         }
         let chunk = chunk.map_err(|err| DownloadError::Failed {
             what: request.what.to_owned(),
-            reason: err.to_string(),
+            reason: crate::describe_request_error(err),
         })?;
         file.write_all(&chunk)
             .await
@@ -293,6 +296,11 @@ pub(crate) fn map_io(context: &str, err: std::io::Error) -> DownloadError {
         };
     }
     DownloadError::io(context.to_owned(), err)
+}
+
+/// The reason for a refused response, naming the link without its secrets.
+fn status_failure(url: &str, status: reqwest::StatusCode) -> String {
+    format!("{} returned HTTP {status}", crate::redact_url(url))
 }
 
 #[cfg(test)]
@@ -437,6 +445,50 @@ mod tests {
             partial_path(Path::new("/models/model.gguf")),
             partial_path(Path::new("/models/model.bin"))
         );
+    }
+
+    #[test]
+    fn a_refused_response_names_the_link_without_its_secrets() {
+        let reason = status_failure(
+            "https://user:pw@example.com/m.gguf?token=sekrit",
+            reqwest::StatusCode::FORBIDDEN,
+        );
+        assert_eq!(
+            reason,
+            "https://example.com/m.gguf returned HTTP 403 Forbidden"
+        );
+    }
+
+    /// A transfer that fails reports why without the link's token or
+    /// credentials. A closed loopback port: no network is used.
+    #[tokio::test]
+    async fn a_failed_request_never_reports_the_links_secrets() {
+        let temp = TempDir::new("redact");
+        let destination = temp.0.join("out.bin");
+        let client = crate::client("test").expect("client");
+
+        let err = fetch(
+            &client,
+            Fetch {
+                url: "https://user:hunter2@127.0.0.1:9/m.gguf?token=sekrit-token#frag",
+                destination: &destination,
+                expected_sha256: None,
+                total_size: None,
+                what: "the model",
+            },
+            &|_, _| {},
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("nothing listens on port 9");
+
+        let text = err.to_string();
+        assert_eq!(err.code(), "download_failed", "{text}");
+        for secret in ["sekrit-token", "hunter2", "user:", "frag"] {
+            assert!(!text.contains(secret), "{secret} leaked: {text}");
+        }
+        // Still says what went wrong.
+        assert!(text.contains("error sending request"), "{text}");
     }
 
     #[tokio::test]

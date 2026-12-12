@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- **A model link's secrets could appear in a failed download's message.** When
+  a link download failed, its reason carried the whole link, because the HTTP
+  library appends the URL to its errors. That included a token in the query
+  string, `user:password@` credentials, and the URL after a redirect, which can
+  be a pre-signed one. The message reaches the job list, the panel and the log.
+  The reason now names the link by scheme, host and path only. The log line for
+  a finished download no longer keeps `user:password@` in front of the host,
+  and the link recorded in the catalog file is stored without credentials.
+
 ## [0.8.1] - 2026-10-10
 
 This patch release brings the router's **Jev Settings into the desktop
