@@ -391,8 +391,8 @@ fn require_local(peer: &PeerKey) -> Option<Response> {
             StatusCode::FORBIDDEN,
             axum::Json(json!({
                 "error": {
-                    "message": "changing keys or the bind configuration is only allowed \
-                                from the machine running the gateway",
+                    "message": "changing keys, the bind configuration or the model storage location is only \
+                                allowed from the machine running the gateway",
                     "type": "invalid_request_error",
                     "code": "local_only",
                 }
@@ -728,4 +728,121 @@ fn config_matches_running(config: &ApiConfig, running: &[std::net::SocketAddr]) 
     }
     let have: BTreeSet<_> = running.iter().copied().collect();
     want == have
+}
+
+// --- Model storage location --------------------------------------------------
+//
+// The same two rules as the bind configuration: reading is open to any caller
+// the gateway already authenticates, and changing is loopback-only — choosing
+// which disk the gateway writes gigabytes onto is an administrative decision
+// about this machine, not something a key handed to a remote agent should
+// allow. An operator elsewhere reaches it over an SSH tunnel to the gateway's
+// loopback address, or runs `hermes config storage set` on the machine.
+
+/// The body of `PUT /api/v1/gateway/storage`.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct StorageRequest {
+    /// An absolute directory on the gateway's machine; `null` or `""` resets
+    /// to the default.
+    path: Option<String>,
+}
+
+fn storage_report(state: &GatewayState, peer: &PeerKey) -> Option<crate::storage::StorageReport> {
+    let paths = state.config.paths.as_ref()?;
+    // Only a caller that could act on it learns where the marker is; for
+    // anyone else the picker is not on offer anyway.
+    let instance = if peer.is_local() {
+        crate::storage::instance_marker(paths)
+    } else {
+        None
+    };
+    Some(crate::storage::report(paths, peer.is_local(), instance))
+}
+
+/// `GET /api/v1/gateway/storage` — where downloads go, and whether it is usable.
+pub async fn get_storage(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    peer: PeerKey,
+) -> Response {
+    if let Some(refusal) = authorize(&state, &headers) {
+        return refusal;
+    }
+    if state.config.paths.is_none() {
+        return no_data_directory();
+    }
+    let for_report = Arc::clone(&state);
+    match tokio::task::spawn_blocking(move || storage_report(&for_report, &peer)).await {
+        Ok(Some(report)) => axum::Json(report).into_response(),
+        Ok(None) => no_data_directory(),
+        Err(err) => Failure::Unreachable(err.to_string()).into_response(),
+    }
+}
+
+/// `PUT /api/v1/gateway/storage` — choose where future downloads go.
+///
+/// Validated before anything is written: a directory that is missing, not a
+/// directory, unwritable, one of Lightweight's own, or too full for the
+/// smallest model is refused with a code and a message, and the stored setting
+/// is left exactly as it was. Nothing already installed moves.
+pub async fn save_storage(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    peer: PeerKey,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(refusal) = authorize(&state, &headers) {
+        return refusal;
+    }
+    if let Some(refusal) = require_local(&peer) {
+        return refusal;
+    }
+    let Some(paths) = state.config.paths.clone() else {
+        return no_data_directory();
+    };
+    let request: StorageRequest = if body.is_empty() {
+        StorageRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(err) => return bad_request("body", &err.to_string()),
+        }
+    };
+
+    let for_report = Arc::clone(&state);
+    let outcome = tokio::task::spawn_blocking(move || {
+        let store = lightweight_store::StorageConfigStore::new(paths.storage_config_file());
+        crate::storage::save_choice(&paths, &store, request.path.as_deref())
+            .map(|_| storage_report(&for_report, &peer))
+    })
+    .await;
+    match outcome {
+        Ok(Ok(Some(report))) => axum::Json(report).into_response(),
+        Ok(Ok(None)) => no_data_directory(),
+        Ok(Err(crate::storage::SaveFailure::Refused(problem))) => (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({
+                "error": {
+                    "message": problem.to_string(),
+                    "type": "invalid_request_error",
+                    "param": "path",
+                    "code": problem.code(),
+                }
+            })),
+        )
+            .into_response(),
+        Ok(Err(crate::storage::SaveFailure::Store(reason))) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({
+                "error": {
+                    "message": format!("the storage setting could not be saved: {reason}"),
+                    "type": "server_error",
+                    "code": "storage_config_unwritable",
+                }
+            })),
+        )
+            .into_response(),
+        Err(err) => Failure::Unreachable(err.to_string()).into_response(),
+    }
 }

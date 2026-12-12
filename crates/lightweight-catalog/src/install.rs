@@ -29,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 use crate::error::CatalogError;
 use crate::manifest::{self, CatalogModel};
 use crate::record::{InstalledModel, Integrity, Source, slug_for};
+use crate::storage::{self, Destination};
 use crate::store::CatalogStore;
 
 /// `EXDEV`: a rename across filesystems.
@@ -142,6 +143,25 @@ impl Installer {
         progress: &mpsc::Sender<InstallProgress>,
         cancel: &CancellationToken,
     ) -> Result<InstalledModel, CatalogError> {
+        self.add_into(
+            store,
+            request,
+            &self.default_destination(),
+            progress,
+            cancel,
+        )
+        .await
+    }
+
+    /// [`Installer::add`], into a given [`Destination`].
+    pub async fn add_into(
+        &self,
+        store: &mut CatalogStore,
+        request: &AddModel,
+        destination: &Destination,
+        progress: &mpsc::Sender<InstallProgress>,
+        cancel: &CancellationToken,
+    ) -> Result<InstalledModel, CatalogError> {
         let _ = progress.try_send(InstallProgress::Resolving);
         let plan = self.plan(request).await?;
         store.ensure_id_unaliased(&plan.id)?;
@@ -149,7 +169,10 @@ impl Installer {
             let _ = progress.try_send(InstallProgress::Done);
             return Ok(existing);
         }
-        let scanned = self.fetch(&plan, progress, cancel).await?;
+        let replaceable = Self::replaceable(store, &plan);
+        let scanned = self
+            .fetch_into(&plan, destination, replaceable.as_deref(), progress, cancel)
+            .await?;
         let record = Self::commit(store, scanned)?;
         let _ = progress.try_send(InstallProgress::Done);
         Ok(record)
@@ -233,12 +256,78 @@ impl Installer {
         progress: &mpsc::Sender<InstallProgress>,
         cancel: &CancellationToken,
     ) -> Result<Scanned, CatalogError> {
-        std::fs::create_dir_all(&self.downloads_dir)
-            .map_err(|err| CatalogError::io("creating the downloads directory", err))?;
-        std::fs::create_dir_all(&self.models_dir)
-            .map_err(|err| CatalogError::io("creating the models directory", err))?;
+        self.fetch_into(plan, &self.default_destination(), None, progress, cancel)
+            .await
+    }
 
-        let staged = self.downloads_dir.join(&plan.file_name);
+    /// Where downloads go when no other location has been chosen: the
+    /// directories this installer was built with.
+    pub fn default_destination(&self) -> Destination {
+        Destination {
+            models_dir: self.models_dir.clone(),
+            staging_dir: self.downloads_dir.clone(),
+            custom: false,
+        }
+    }
+
+    /// The file a download of `plan` may replace: the one the catalog already
+    /// records under the same id, when that file is one we downloaded.
+    ///
+    /// Anything else with the same name — a file the user put there, an
+    /// imported model, a file left behind by a removed record — is not ours
+    /// and is stepped around rather than overwritten.
+    pub fn replaceable(store: &CatalogStore, plan: &Plan) -> Option<PathBuf> {
+        store
+            .get(&plan.id)
+            .filter(|existing| existing.is_ours_to_delete())
+            .map(|existing| existing.path.clone())
+    }
+
+    /// [`Installer::fetch`], into a given [`Destination`].
+    ///
+    /// The destination is the job's for its whole life: decided when the job
+    /// starts and never re-read, so changing the storage setting while this
+    /// runs affects the next download, not this one.
+    ///
+    /// For an operator-chosen destination the directory must already exist
+    /// (see [`crate::storage`]); the partial file is checked not to be a link,
+    /// and, when the size is known in advance, the free space is checked
+    /// before any bytes move. The finished file is placed under its own name
+    /// unless something that is not `replaceable` already has that name, in
+    /// which case a numbered name is used: nothing that is not ours is ever
+    /// overwritten.
+    pub async fn fetch_into(
+        &self,
+        plan: &Plan,
+        destination: &Destination,
+        replaceable: Option<&Path>,
+        progress: &mpsc::Sender<InstallProgress>,
+        cancel: &CancellationToken,
+    ) -> Result<Scanned, CatalogError> {
+        if destination.custom {
+            // Never created: a missing directory is an unmounted drive or a
+            // typo, and either way the operator is told.
+            storage::inspect(&destination.models_dir)
+                .map_err(|problem| CatalogError::StorageUnavailable { problem })?;
+        } else {
+            std::fs::create_dir_all(&destination.staging_dir)
+                .map_err(|err| CatalogError::io("creating the downloads directory", err))?;
+            std::fs::create_dir_all(&destination.models_dir)
+                .map_err(|err| CatalogError::io("creating the models directory", err))?;
+        }
+
+        let staged = destination.staging_dir.join(&plan.file_name);
+        if destination.custom {
+            refuse_links(&staged)?;
+            refuse_links(&lightweight_download::partial_path(&staged))?;
+            if let Some(total) = plan.total_size {
+                let already = std::fs::metadata(lightweight_download::partial_path(&staged))
+                    .map(|meta| meta.len())
+                    .unwrap_or(0);
+                storage::ensure_space(&destination.models_dir, total.saturating_sub(already))
+                    .map_err(|problem| CatalogError::StorageUnavailable { problem })?;
+            }
+        }
         let sink = progress.clone();
         let fetched = lightweight_download::fetch(
             &self.client,
@@ -268,8 +357,12 @@ impl Installer {
             }
         };
 
-        let destination = self.models_dir.join(&plan.file_name);
-        move_into_place(&staged, &destination)?;
+        let final_path = place(
+            &staged,
+            &destination.models_dir,
+            &plan.file_name,
+            replaceable,
+        )?;
 
         tracing::info!(
             target: targets::MODEL,
@@ -284,7 +377,7 @@ impl Installer {
 
         Ok(Scanned {
             id: Some(plan.id.clone()),
-            path: destination,
+            path: final_path,
             bytes: fetched.bytes,
             sha256: fetched.sha256,
             integrity: plan.integrity,
@@ -479,6 +572,103 @@ pub fn read_header(path: &Path) -> Result<ModelMetadata, CatalogError> {
     })
 }
 
+/// Refuse to write through a symbolic link at `path`.
+///
+/// In an operator-chosen directory that other accounts may be able to write
+/// to, a link planted where a partial file will be opened would turn the
+/// download into a write to wherever the link points.
+fn refuse_links(path: &Path) -> Result<(), CatalogError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(CatalogError::StorageUnavailable {
+            problem: storage::StorageProblem::Reserved {
+                path: path.to_path_buf(),
+                reason: "it is a symbolic link, and a download is never written through one"
+                    .to_owned(),
+            },
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// The most numbered names tried before giving up, so a directory full of
+/// `model-N.gguf` cannot turn placement into an unbounded loop.
+const MAX_NAME_ATTEMPTS: u32 = 1000;
+
+/// `name` for the first attempt, then `stem-2.ext`, `stem-3.ext`, ...
+fn numbered(name: &str, attempt: u32) -> String {
+    if attempt <= 1 {
+        return name.to_owned();
+    }
+    match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => format!("{stem}-{attempt}.{extension}"),
+        _ => format!("{name}-{attempt}"),
+    }
+}
+
+/// Whether two paths name the same file, allowing for one being canonical.
+fn same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Move a verified, staged file into `models_dir` without overwriting anything
+/// that is not ours, and return where it landed.
+///
+/// The name is claimed with `create_new` — atomic, and refusing to follow a
+/// link planted at the name — before the staged file is moved over the empty
+/// placeholder it just created. The only file ever replaced is `replaceable`,
+/// the one the catalog already records for this model's id.
+fn place(
+    staged: &Path,
+    models_dir: &Path,
+    file_name: &str,
+    replaceable: Option<&Path>,
+) -> Result<PathBuf, CatalogError> {
+    for attempt in 1..=MAX_NAME_ATTEMPTS {
+        let candidate = models_dir.join(numbered(file_name, attempt));
+        if replaceable.is_some_and(|ours| same_file(ours, &candidate)) {
+            move_into_place(staged, &candidate)?;
+            return Ok(candidate);
+        }
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(placeholder) => {
+                drop(placeholder);
+                if let Err(err) = move_into_place(staged, &candidate) {
+                    // Only our own empty placeholder is ever removed here.
+                    if std::fs::metadata(&candidate).is_ok_and(|meta| meta.len() == 0) {
+                        let _ = std::fs::remove_file(&candidate);
+                    }
+                    return Err(err);
+                }
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(CatalogError::io(
+                    format!("reserving {} for the model", candidate.display()),
+                    err,
+                ));
+            }
+        }
+    }
+    Err(CatalogError::io(
+        format!(
+            "finding a free file name for {file_name} in {}",
+            models_dir.display()
+        ),
+        std::io::Error::from(std::io::ErrorKind::AlreadyExists),
+    ))
+}
+
 /// Move a staged file into the models directory.
 ///
 /// A rename when both sit on one filesystem, which is the normal case; a copy
@@ -532,12 +722,46 @@ fn file_name_from_url(url: &str) -> String {
     let name = path.rsplit('/').next().unwrap_or("");
     let name = name.trim();
     // A path component cannot be trusted to be a file name: it arrives from
-    // outside and gets joined onto our models directory.
-    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
-        "model.gguf".to_owned()
-    } else {
+    // outside and gets joined onto our models directory — which may now be an
+    // operator's shared storage, on any platform.
+    if is_safe_file_name(name) {
         name.to_owned()
+    } else {
+        "model.gguf".to_owned()
     }
+}
+
+/// Whether a name from a URL can be used as a file name on every platform the
+/// gateway runs on, without meaning something else to the filesystem.
+///
+/// Refused: path separators and `.`/`..`; a leading dot (a hidden file, and
+/// the staging directory's own name); characters Windows reserves, including
+/// `:`, which would address an NTFS alternate data stream; control
+/// characters; a trailing dot or space, which Windows silently strips; the
+/// Windows device names (`CON`, `NUL`, `COM1`, ...) with any extension; and
+/// anything too long to be a file name on common filesystems.
+fn is_safe_file_name(name: &str) -> bool {
+    const RESERVED_CHARS: [char; 9] = ['/', '\\', ':', '*', '?', '"', '<', '>', '|'];
+    const DEVICES: [&str; 4] = ["con", "prn", "aux", "nul"];
+    if name.is_empty()
+        || name.len() > 200
+        || name.starts_with('.')
+        || name.ends_with(['.', ' '])
+        || name.contains(RESERVED_CHARS)
+        || name.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_lowercase();
+    let numbered_device = (stem.starts_with("com") || stem.starts_with("lpt"))
+        && stem.len() == 4
+        && stem[3..].chars().all(|c| c.is_ascii_digit());
+    !(DEVICES.contains(&stem.as_str()) || numbered_device)
 }
 
 /// The URL without its query string or fragment.
@@ -597,6 +821,271 @@ mod tests {
         ] {
             assert_eq!(file_name_from_url(hostile), "model.gguf", "{hostile}");
         }
+    }
+
+    #[test]
+    fn a_name_that_means_something_else_to_a_filesystem_is_not_used() {
+        for hostile in [
+            "https://example.com/.hidden.gguf",
+            "https://example.com/.lightweight-partial",
+            "https://example.com/model.gguf:stream",
+            "https://example.com/con.gguf",
+            "https://example.com/NUL",
+            "https://example.com/com1.gguf",
+            "https://example.com/LPT9.txt",
+            "https://example.com/trailing.",
+            "https://example.com/a%0Ab.gguf\u{7}",
+            "https://example.com/a|b.gguf",
+        ] {
+            assert_eq!(file_name_from_url(hostile), "model.gguf", "{hostile}");
+        }
+        let long = format!("https://example.com/{}.gguf", "a".repeat(300));
+        assert_eq!(file_name_from_url(&long), "model.gguf");
+        // Ordinary names, including ones that merely start like a device.
+        for (link, name) in [
+            ("https://example.com/console.gguf", "console.gguf"),
+            ("https://example.com/com10.gguf", "com10.gguf"),
+            (
+                "https://example.com/Qwen3-1.7B-Q4_K_M.gguf",
+                "Qwen3-1.7B-Q4_K_M.gguf",
+            ),
+        ] {
+            assert_eq!(file_name_from_url(link), name, "{link}");
+        }
+    }
+
+    /// A directory unique to one test, removed when it ends.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "hermes-install-{tag}-{}-{sequence}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("scratch");
+            Self(path)
+        }
+
+        fn staged(&self, bytes: &[u8]) -> PathBuf {
+            let staged = self.0.join("staged.bin");
+            std::fs::write(&staged, bytes).expect("stage");
+            staged
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn an_unrelated_file_with_the_same_name_is_stepped_around_not_overwritten() {
+        let scratch = Scratch::new("collision");
+        let models = scratch.0.join("models");
+        std::fs::create_dir_all(&models).expect("dir");
+        std::fs::write(models.join("m.gguf"), b"theirs").expect("theirs");
+        std::fs::write(models.join("m-2.gguf"), b"also theirs").expect("theirs");
+
+        let placed = place(&scratch.staged(b"ours"), &models, "m.gguf", None).expect("placed");
+        assert_eq!(placed, models.join("m-3.gguf"));
+        assert_eq!(std::fs::read(&placed).expect("read"), b"ours");
+        assert_eq!(
+            std::fs::read(models.join("m.gguf")).expect("read"),
+            b"theirs"
+        );
+        assert_eq!(
+            std::fs::read(models.join("m-2.gguf")).expect("read"),
+            b"also theirs"
+        );
+    }
+
+    #[test]
+    fn the_file_the_catalog_already_records_is_replaced_in_place() {
+        let scratch = Scratch::new("replace");
+        let models = scratch.0.join("models");
+        std::fs::create_dir_all(&models).expect("dir");
+        let ours = models.join("m.gguf");
+        std::fs::write(&ours, b"old bytes").expect("old");
+
+        let placed =
+            place(&scratch.staged(b"new"), &models, "m.gguf", Some(&ours)).expect("placed");
+        assert_eq!(placed, ours);
+        assert_eq!(std::fs::read(&ours).expect("read"), b"new");
+        assert!(!models.join("m-2.gguf").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_planted_at_the_name_is_never_written_through() {
+        let scratch = Scratch::new("planted");
+        let models = scratch.0.join("models");
+        std::fs::create_dir_all(&models).expect("dir");
+        let target = scratch.0.join("precious");
+        std::fs::write(&target, b"precious").expect("target");
+        std::os::unix::fs::symlink(&target, models.join("m.gguf")).expect("link");
+
+        let placed = place(&scratch.staged(b"ours"), &models, "m.gguf", None).expect("placed");
+        assert_eq!(placed, models.join("m-2.gguf"));
+        assert_eq!(std::fs::read(&target).expect("read"), b"precious");
+    }
+
+    #[test]
+    fn numbered_names_keep_the_extension() {
+        assert_eq!(numbered("m.gguf", 1), "m.gguf");
+        assert_eq!(numbered("m.gguf", 2), "m-2.gguf");
+        assert_eq!(numbered("a.b.gguf", 3), "a.b-3.gguf");
+        assert_eq!(numbered("noext", 2), "noext-2");
+    }
+
+    #[tokio::test]
+    async fn a_chosen_location_that_has_gone_away_is_an_error_not_a_fallback() {
+        let scratch = Scratch::new("gone");
+        let default_models = scratch.0.join("default-models");
+        let installer =
+            Installer::new(&default_models, scratch.0.join("downloads")).expect("installer");
+        let chosen = scratch.0.join("unmounted");
+        let destination = Destination {
+            models_dir: chosen.clone(),
+            staging_dir: chosen.join(crate::storage::STAGING_DIR_NAME),
+            custom: true,
+        };
+        let plan = Plan {
+            id: "m".into(),
+            file_name: "m.gguf".into(),
+            url: "https://127.0.0.1:9/m.gguf".into(),
+            expected_sha256: None,
+            total_size: None,
+            integrity: Integrity::Recorded,
+            source: Source::Link {
+                url: "https://127.0.0.1:9/m.gguf".into(),
+            },
+        };
+        let (progress, _updates) = mpsc::channel(8);
+        let err = installer
+            .fetch_into(
+                &plan,
+                &destination,
+                None,
+                &progress,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect_err("the chosen directory is missing");
+        assert_eq!(err.code(), "storage_unavailable", "{err}");
+        assert!(!chosen.exists(), "a chosen directory is never created");
+        assert!(
+            !default_models.exists(),
+            "and nothing fell back to the default"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_known_size_that_will_not_fit_is_refused_before_any_bytes_move() {
+        let scratch = Scratch::new("nofit");
+        let chosen = scratch.0.join("chosen");
+        std::fs::create_dir_all(&chosen).expect("dir");
+        let destination = crate::storage::prepare(&chosen, 0).expect("usable");
+        let installer =
+            Installer::new(scratch.0.join("m"), scratch.0.join("d")).expect("installer");
+        let plan = Plan {
+            id: "m".into(),
+            file_name: "m.gguf".into(),
+            url: "https://127.0.0.1:9/m.gguf".into(),
+            expected_sha256: Some("a".repeat(64)),
+            total_size: Some(u64::MAX),
+            integrity: Integrity::Manifest,
+            source: Source::Link {
+                url: "https://127.0.0.1:9/m.gguf".into(),
+            },
+        };
+        let (progress, _updates) = mpsc::channel(8);
+        let err = installer
+            .fetch_into(
+                &plan,
+                &destination,
+                None,
+                &progress,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect_err("no disk holds u64::MAX bytes");
+        assert_eq!(err.code(), "storage_insufficient_space", "{err}");
+        assert!(
+            !destination.staging_dir.join("m.gguf.part").exists(),
+            "refused before a partial file was opened"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_partial_file_that_is_a_link_is_refused() {
+        let scratch = Scratch::new("partial-link");
+        let chosen = scratch.0.join("chosen");
+        std::fs::create_dir_all(&chosen).expect("dir");
+        let destination = crate::storage::prepare(&chosen, 0).expect("usable");
+        let victim = scratch.0.join("victim");
+        std::fs::write(&victim, b"keep me").expect("victim");
+        std::os::unix::fs::symlink(&victim, destination.staging_dir.join("m.gguf.part"))
+            .expect("link");
+        let installer =
+            Installer::new(scratch.0.join("m"), scratch.0.join("d")).expect("installer");
+        let plan = Plan {
+            id: "m".into(),
+            file_name: "m.gguf".into(),
+            url: "https://127.0.0.1:9/m.gguf".into(),
+            expected_sha256: None,
+            total_size: None,
+            integrity: Integrity::Recorded,
+            source: Source::Link {
+                url: "https://127.0.0.1:9/m.gguf".into(),
+            },
+        };
+        let (progress, _updates) = mpsc::channel(8);
+        let err = installer
+            .fetch_into(
+                &plan,
+                &destination,
+                None,
+                &progress,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect_err("a planted link");
+        assert_eq!(err.code(), "storage_unavailable", "{err}");
+        assert_eq!(std::fs::read(&victim).expect("read"), b"keep me");
+    }
+
+    #[test]
+    fn only_a_downloaded_record_is_replaceable() {
+        let plan = Plan {
+            id: "m".into(),
+            file_name: "m.gguf".into(),
+            url: "https://example.com/m.gguf".into(),
+            expected_sha256: None,
+            total_size: None,
+            integrity: Integrity::Recorded,
+            source: Source::Link {
+                url: "https://example.com/m.gguf".into(),
+            },
+        };
+        let downloaded = store_with("m", "aa", Path::new("/models/m.gguf"));
+        assert_eq!(
+            Installer::replaceable(&downloaded, &plan),
+            Some(PathBuf::from("/models/m.gguf"))
+        );
+
+        let mut imported = CatalogStore::in_memory();
+        let mut record = downloaded.get("m").expect("record").clone();
+        record.source = Source::Import {
+            original_path: PathBuf::from("/srv/users/me/m.gguf"),
+        };
+        imported.insert(record).expect("insert");
+        assert_eq!(Installer::replaceable(&imported, &plan), None);
     }
 
     #[test]

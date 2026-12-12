@@ -380,6 +380,29 @@ enum RouterAction {
 enum ConfigAction {
     /// Print the persisted bind configuration.
     Show,
+    /// Show or change where downloaded models are stored.
+    ///
+    /// The directory must already exist on this machine and be writable by
+    /// the account the gateway runs as. It applies to downloads that start
+    /// afterwards, including on a running gateway; nothing already installed
+    /// is moved, and a download in progress keeps its original destination.
+    Storage {
+        #[command(subcommand)]
+        action: Option<StorageAction>,
+    },
+}
+
+#[derive(Subcommand)]
+enum StorageAction {
+    /// Print the current location (the default when none is set).
+    Show,
+    /// Store future downloads in DIR, an existing absolute directory.
+    Set {
+        #[arg(value_name = "DIR")]
+        path: PathBuf,
+    },
+    /// Go back to the default location.
+    Reset,
 }
 
 #[derive(Subcommand)]
@@ -647,6 +670,9 @@ fn describe_limit(limit: lightweight_store::RateLimit) -> String {
 
 fn config_command(cli: &Cli, out: &mut String, action: &ConfigAction) -> Result<ExitCode, String> {
     let paths = lightweight_system_info::DataPaths::discover().map_err(serve::describe)?;
+    if let ConfigAction::Storage { action } = action {
+        return storage_command(cli, out, &paths, action.as_ref());
+    }
     let store = lightweight_store::ApiConfigStore::new(paths.api_config_file());
     let config = store.load().map_err(serve::describe)?;
 
@@ -670,8 +696,83 @@ fn config_command(cli: &Cli, out: &mut String, action: &ConfigAction) -> Result<
                 }
             }
         }
+        // Handled above, before the bind configuration is read.
+        ConfigAction::Storage { .. } => {}
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// `hermes config storage [show|set DIR|reset]`.
+///
+/// The command-line route to the setting the panel's Models page changes,
+/// for a headless server: it runs as whoever invokes it, on this machine, so
+/// the operating system's permissions on the config directory are the guard.
+fn storage_command(
+    cli: &Cli,
+    out: &mut String,
+    paths: &lightweight_system_info::DataPaths,
+    action: Option<&StorageAction>,
+) -> Result<ExitCode, String> {
+    let store = lightweight_store::StorageConfigStore::new(paths.storage_config_file());
+    match action {
+        Some(StorageAction::Set { path }) => {
+            let given = path.to_string_lossy();
+            lightweight_gateway::storage::save_choice(paths, &store, Some(&given)).map_err(
+                |failure| match failure {
+                    lightweight_gateway::storage::SaveFailure::Refused(problem) => {
+                        format!("{problem} ({})", problem.code())
+                    }
+                    lightweight_gateway::storage::SaveFailure::Store(reason) => {
+                        format!("the storage setting could not be saved: {reason}")
+                    }
+                },
+            )?;
+        }
+        Some(StorageAction::Reset) => {
+            lightweight_gateway::storage::save_choice(paths, &store, None).map_err(|failure| {
+                format!("the storage setting could not be reset: {failure:?}")
+            })?;
+        }
+        Some(StorageAction::Show) | None => {}
+    }
+
+    let report = lightweight_gateway::storage::report(paths, true, None);
+    if cli.json {
+        render_json(out, &report);
+    } else {
+        line!(out, "config file  {}", store.path().display());
+        line!(out, "location     {}", report.effective.display());
+        match &report.custom {
+            Some(_) => line!(
+                out,
+                "             (chosen; default is {})",
+                report.default.display()
+            ),
+            None => line!(out, "             (the default)"),
+        }
+        line!(out, "partials     {}", report.staging.display());
+        if let Some(available) = report.available_bytes {
+            line!(out, "free         {}", Bytes(available));
+        }
+        if let Some(problem) = &report.problem {
+            line!(out, "PROBLEM      {} ({})", problem.message, problem.code);
+        }
+        if matches!(
+            action,
+            Some(StorageAction::Set { .. } | StorageAction::Reset)
+        ) {
+            line!(
+                out,
+                "\nApplies to downloads that start from now on, on a running gateway too. \
+                 Nothing already installed was moved."
+            );
+        }
+    }
+    Ok(if report.problem.is_some() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 /// A multi-threaded runtime for the commands that do I/O.

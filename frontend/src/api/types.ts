@@ -295,6 +295,30 @@ export interface GatewayBindConfig {
   matches_running: boolean;
 }
 
+/**
+ * `GET /api/v1/gateway/storage`: where downloaded models are saved.
+ *
+ * Every path is on the gateway's machine, which need not be the machine the
+ * panel is open on.
+ */
+export interface StorageLocation {
+  /** The directory the next download is saved in. */
+  effective: string;
+  /** The built-in location, used until an operator chooses another. */
+  default: string;
+  /** The operator's choice; `null` means the default applies. */
+  custom: string | null;
+  /** Where a download's partial file lives until it has been verified. */
+  staging: string;
+  state: "ok" | "unavailable" | "unreadable";
+  problem: { code: string; message: string } | null;
+  available_bytes: number | null;
+  /** False when this caller is not on the gateway's machine. */
+  can_change: boolean;
+  /** What the desktop shell checks to know it shares the gateway's machine. */
+  instance: { id: string; marker: string } | null;
+}
+
 /** A row of `GET /api/v1/models`. */
 export interface CatalogRow {
   id: string;

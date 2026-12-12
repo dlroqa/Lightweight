@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lightweight_catalog::install::{AddModel, InstallProgress, Installer};
+use lightweight_catalog::storage::Destination;
 use lightweight_catalog::{CatalogError, CatalogStore, InstalledModel};
 use lightweight_core::{
     Actionable, ErrorKind, GgmlType, ModelId, Remedy, RemedyAction, RuntimeParams, SettingsSection,
@@ -32,6 +33,7 @@ use lightweight_core::{
 use lightweight_inference::{BackendError, LoadProgress, LoadRequest};
 use lightweight_memory::{Estimator, Verdict};
 use lightweight_observability::targets;
+use lightweight_store::StorageConfigStore;
 use lightweight_system_info::CpuInfo;
 use tokio::sync::{Mutex, mpsc};
 
@@ -223,6 +225,11 @@ pub struct ModelManager {
     /// one partial file.
     operation: Mutex<()>,
     defaults: RuntimeDefaults,
+    /// Where the operator chose to store downloads, when this manager has a
+    /// setting to read. `None` means downloads always use the installer's own
+    /// default directories, which is what every manager built before this
+    /// existed did.
+    storage: Option<StorageConfigStore>,
 }
 
 impl ModelManager {
@@ -232,7 +239,36 @@ impl ModelManager {
             installer,
             operation: Mutex::new(()),
             defaults,
+            storage: None,
         }
+    }
+
+    /// Read the model storage location from `store` at the start of every
+    /// download.
+    ///
+    /// Read per job rather than cached, so a change made by the panel or by
+    /// `hermes config storage` on the same machine applies to the next
+    /// download without a restart — and a job already running keeps the
+    /// destination it started with.
+    #[must_use]
+    pub fn with_storage(mut self, store: StorageConfigStore) -> Self {
+        self.storage = Some(store);
+        self
+    }
+
+    /// The setting this manager reads, if it has one.
+    pub fn storage_store(&self) -> Option<&StorageConfigStore> {
+        self.storage.as_ref()
+    }
+
+    /// The directory downloads go to when no location has been chosen.
+    pub fn default_destination(&self) -> Destination {
+        self.installer.default_destination()
+    }
+
+    /// Where a download starting now would be written, or why it cannot be.
+    pub fn destination(&self) -> Result<Destination, CatalogError> {
+        resolve_destination(&self.installer, self.storage.as_ref())
     }
 
     pub fn defaults(&self) -> RuntimeDefaults {
@@ -343,10 +379,43 @@ impl ModelManager {
             return Ok(existing);
         }
 
+        // Decided once, here, and carried by this job to the end: changing the
+        // storage setting while the transfer runs affects the next download.
+        // Off the executor, because a chosen location may be a network mount
+        // that is slow to answer.
+        let destination = {
+            let installer_default = self.installer.default_destination();
+            let storage = self.storage.clone();
+            tokio::task::spawn_blocking(move || {
+                resolve_with_default(installer_default, storage.as_ref())
+            })
+            .await
+            .map_err(|err| {
+                CatalogError::io("checking the storage location", std::io::Error::other(err))
+            })??
+        };
+        let replaceable = {
+            let catalog = self.catalog.lock().await;
+            Installer::replaceable(&catalog, &plan)
+        };
+        tracing::info!(
+            target: targets::MODEL,
+            id = %plan.id,
+            directory = %destination.models_dir.display(),
+            custom = destination.custom,
+            "download destination chosen"
+        );
+
         // No lock held here. This is the part that takes minutes.
         let scanned = self
             .installer
-            .fetch(&plan, progress, &job.cancel_token())
+            .fetch_into(
+                &plan,
+                &destination,
+                replaceable.as_deref(),
+                progress,
+                &job.cancel_token(),
+            )
             .await?;
 
         let mut catalog = self.catalog.lock().await;
@@ -448,6 +517,39 @@ impl ModelManager {
         // A failure to persist this is not worth failing a load over: it costs
         // a remembered default, nothing more.
         let _ = catalog.save();
+    }
+}
+
+/// Where a download starting now should go, given the installer's defaults and
+/// the operator's setting, if any.
+///
+/// Shared by the gateway and `hermes models add`, so the two can never disagree
+/// about where a model lands. An unreadable setting and an unusable chosen
+/// directory are both errors: nothing falls back to the default.
+pub fn resolve_destination(
+    installer: &Installer,
+    storage: Option<&StorageConfigStore>,
+) -> Result<Destination, CatalogError> {
+    resolve_with_default(installer.default_destination(), storage)
+}
+
+fn resolve_with_default(
+    default: Destination,
+    storage: Option<&StorageConfigStore>,
+) -> Result<Destination, CatalogError> {
+    let Some(store) = storage else {
+        return Ok(default);
+    };
+    let config = store
+        .load()
+        .map_err(|err| CatalogError::StorageConfigUnreadable {
+            path: store.path().to_path_buf(),
+            reason: err.to_string(),
+        })?;
+    match config.models_dir {
+        None => Ok(default),
+        Some(dir) => lightweight_catalog::storage::prepare(&dir, 0)
+            .map_err(|problem| CatalogError::StorageUnavailable { problem }),
     }
 }
 

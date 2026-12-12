@@ -273,7 +273,18 @@ hermes models import ~/models/mine.gguf --alias Coder   # ...and give it a short
 hermes models alias <id> Coder        # set or rename an alias
 hermes models alias Coder --clear     # serve it under its id again
 hermes models remove <id> [--delete]
+hermes config storage set /mnt/model-storage   # where future downloads go
 ```
+
+**Where downloads go.** By default, into the data directory. An operator can
+choose a dedicated directory, such as a second disk or a mounted volume, under
+Models → *Model storage location* or with `hermes config storage set <dir>`. It
+applies to future pinned and direct-link downloads; nothing already installed
+or imported moves, and a download in progress keeps its destination. The
+directory must already exist and be writable by the gateway's account. An
+unusable one is an error, never a fallback. Only the gateway's own machine can
+change it. See [docs/MODEL_STORAGE.md](docs/MODEL_STORAGE.md) for permissions,
+services, containers and Flatpak.
 
 **Aliases.** A model's id is derived from its file name, and long. An alias is
 a short name *you* choose — `Coder`, `Fast`, `Jarvis` — that need not resemble

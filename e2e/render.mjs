@@ -162,6 +162,56 @@ async function main() {
       await page.screenshot({ path: `${OUT_DIR}/models-downloads-failure-${theme}.png`, fullPage: true }).catch(() => {});
     }
     if (errors.length) failures.push(`downloads (${theme}): uncaught page error — ${errors[0]}`);
+
+    // The model storage location, as a plain browser sees it: there is no
+    // desktop shell to prove it shares the gateway's machine, so Browse is not
+    // offered and the path is described as the gateway's.
+    console.log(`  -- model storage location (${theme}) --`);
+    const storagePage = await themed.newPage();
+    const storageErrors = [];
+    storagePage.on("pageerror", (err) => storageErrors.push(String(err)));
+    const fail = (message) => {
+      console.log(`  [FAIL] ${message}`);
+      failures.push(`storage (${theme}): ${message}`);
+    };
+    try {
+      const report = storagePage.waitForResponse((r) => r.url() === `${BASE}/api/v1/gateway/storage`, { timeout: SETTLE_MS });
+      await storagePage.goto(`${BASE}/#/models`, { waitUntil: "domcontentloaded" });
+      await storagePage.getByRole("button", { name: "Add model" }).click();
+      const response = await report;
+      if (response.status() !== 200) fail(`GET /api/v1/gateway/storage returned HTTP ${response.status()}`);
+      const body = await response.json();
+      const section = storagePage.locator("section.storage-location");
+      await section.waitFor({ timeout: SETTLE_MS });
+      await storagePage.locator("#storage-path").waitFor({ timeout: SETTLE_MS });
+      await storagePage.waitForFunction(() => document.querySelector("#storage-path")?.value !== "", null, { timeout: SETTLE_MS }).catch(() => {});
+      const shown = await storagePage.locator("#storage-path").inputValue();
+      if (shown !== (body.custom ?? body.effective)) fail(`the field shows “${shown}”, the gateway reports “${body.custom ?? body.effective}”`);
+      if ((await storagePage.getByText("Model storage location", { exact: true }).count()) !== 1) fail("no “Model storage location” label");
+      if ((await storagePage.getByText("Future downloads are saved here. Existing models stay in place.", { exact: true }).count()) !== 1) fail("the helper text is missing");
+      if ((await storagePage.getByRole("button", { name: "Browse" }).count()) !== 0) fail("a plain browser is offered Browse");
+      if ((await storagePage.getByRole("button", { name: "Save location" }).count()) !== 1) fail("no Save location button");
+      if ((await storagePage.locator("#storage-path").getAttribute("placeholder")) !== "/mnt/model-storage") fail("the placeholder is not /mnt/model-storage");
+      for (const [width, height, suffix] of [[1440, 900, ""], [960, 640, "-960x640"]]) {
+        await storagePage.setViewportSize({ width, height });
+        await section.scrollIntoViewIfNeeded();
+        const fit = await section.evaluate((el) => {
+          const box = el.getBoundingClientRect();
+          const clipped = [...el.querySelectorAll("input, button")].some((c) => {
+            const r = c.getBoundingClientRect();
+            return r.width === 0 || r.right > box.right + 1 || r.left < box.left - 1;
+          });
+          return { clipped, overflow: el.scrollWidth > el.clientWidth + 1 };
+        });
+        if (fit.clipped || fit.overflow) fail(`at ${width}×${height} a control is clipped (${JSON.stringify(fit)})`);
+        await section.screenshot({ path: `${OUT_DIR}/models-storage-${theme}${suffix}.png` });
+      }
+      console.log(`  [${failures.some((f) => f.startsWith(`storage (${theme})`)) ? "FAIL" : "ok"}] model storage location (${theme})`);
+    } catch (err) {
+      fail(err instanceof Error ? err.message : String(err));
+      await storagePage.screenshot({ path: `${OUT_DIR}/models-storage-failure-${theme}.png`, fullPage: true }).catch(() => {});
+    }
+    if (storageErrors.length) fail(`uncaught page error — ${storageErrors[0]}`);
     await themed.close();
   }
 

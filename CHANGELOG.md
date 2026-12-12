@@ -6,6 +6,20 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- **A model storage location.** Models → *Add a model* now ends with a
+  *Model storage location* field: an absolute directory on the gateway's
+  machine, such as a dedicated disk or a mounted volume, where future pinned
+  and direct-link downloads are saved, with their partial files beside them so
+  cancel and resume keep working. It is also available as
+  `hermes config storage [set <dir>|reset]` and
+  `GET/PUT /api/v1/gateway/storage`. Changing it moves nothing: installed and
+  imported models stay where they are, and a download in progress keeps its
+  destination. The directory must already exist and be writable. A missing,
+  unwritable or full directory is reported by name and never replaced by the
+  default. Only the gateway's own machine may change it, as with the bind
+  configuration. **Browse** is offered only when the desktop window shares the
+  gateway's filesystem. See `docs/MODEL_STORAGE.md`.
+
 - **Download progress in the Models table.** A model being downloaded or
   imported now appears in the Models table at once, as a row of its own, with
   its status (Queued, Preparing, Downloading, Verifying, Adding) and a progress
@@ -33,6 +47,13 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- **A finished download could overwrite a file it did not own.** A download
+  was renamed over any file already holding its name in the models directory.
+  It now claims the name atomically and steps around a file the catalog does
+  not record for that model (`name-2.gguf`, ...); only the model's own earlier
+  file is replaced when it is downloaded again. A link whose last segment is a
+  hidden name, contains characters Windows reserves (such as `:`), or is a
+  Windows device name (`CON`, `NUL`, ...) is saved as `model.gguf`.
 - **A stalled download could not be cancelled.** Cancel was only noticed when
   the next chunk arrived, so a host that stopped sending, or never answered,
   held the job in Cancelling indefinitely. The wait for the response and for

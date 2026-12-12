@@ -62,6 +62,26 @@ pub enum CatalogError {
         owner: String,
     },
 
+    /// The storage location a download was going to use cannot be used.
+    ///
+    /// Raised before any bytes move, and never answered by writing somewhere
+    /// else: the operator chose this location, usually to keep downloads off
+    /// another disk, so a silent fallback would defeat the setting.
+    #[error(
+        "the model storage location cannot be used, so nothing was downloaded: {problem}. \
+         Fix it, or choose another location on the Models page; Lightweight does not fall back to another directory"
+    )]
+    StorageUnavailable {
+        problem: crate::storage::StorageProblem,
+    },
+
+    /// The storage setting itself could not be read.
+    #[error(
+        "the model storage setting at {} could not be read, so nothing was downloaded: {reason}",
+        path.display()
+    )]
+    StorageConfigUnreadable { path: PathBuf, reason: String },
+
     #[error(transparent)]
     Download(#[from] DownloadError),
 
@@ -97,6 +117,13 @@ impl Actionable for CatalogError {
             Self::AliasInUse { .. } => "alias_in_use",
             Self::AliasIsModelId { .. } => "alias_is_model_id",
             Self::ModelIdIsAlias { .. } => "model_id_is_alias",
+            Self::StorageUnavailable { problem } => match problem {
+                crate::storage::StorageProblem::InsufficientSpace { .. } => {
+                    "storage_insufficient_space"
+                }
+                _ => "storage_unavailable",
+            },
+            Self::StorageConfigUnreadable { .. } => "storage_config_unreadable",
             Self::Download(err) => err.code(),
             Self::Io { .. } => "io_error",
         }
@@ -118,6 +145,11 @@ impl Actionable for CatalogError {
             // either: unloading first is a real, ordered thing to do.
             Self::InUse { .. } => ErrorKind::InvalidRequest,
             Self::CatalogUnreadable { .. } | Self::Io { .. } => ErrorKind::Internal,
+            // A precondition on this machine, like low memory: retrying
+            // unchanged fails again, and the remedy says what would succeed.
+            Self::StorageUnavailable { .. } | Self::StorageConfigUnreadable { .. } => {
+                ErrorKind::ResourceExhausted
+            }
             Self::Download(err) => err.kind(),
         }
     }
@@ -160,6 +192,14 @@ impl Actionable for CatalogError {
                     section: SettingsSection::Models,
                 },
             )],
+            Self::StorageUnavailable { .. } | Self::StorageConfigUnreadable { .. } => {
+                vec![Remedy::new(
+                    "Check the model storage location on the Models page",
+                    RemedyAction::OpenSettings {
+                        section: SettingsSection::Models,
+                    },
+                )]
+            }
             Self::Download(err) => err.remedies(),
             _ => Vec::new(),
         }
@@ -204,6 +244,29 @@ mod tests {
             "{said}"
         );
         assert_eq!(err.remedies().len(), 1);
+    }
+
+    #[test]
+    fn an_unusable_storage_location_says_so_and_names_no_fallback() {
+        let err = CatalogError::StorageUnavailable {
+            problem: crate::storage::StorageProblem::NotFound {
+                path: PathBuf::from("/mnt/model-storage"),
+            },
+        };
+        assert_eq!(err.code(), "storage_unavailable");
+        let said = err.to_string();
+        assert!(said.contains("/mnt/model-storage"), "{said}");
+        assert!(said.contains("does not fall back"), "{said}");
+        assert_eq!(err.remedies().len(), 1);
+
+        let full = CatalogError::StorageUnavailable {
+            problem: crate::storage::StorageProblem::InsufficientSpace {
+                path: PathBuf::from("/mnt/model-storage"),
+                available: 1,
+                needed: 2,
+            },
+        };
+        assert_eq!(full.code(), "storage_insufficient_space");
     }
 
     #[test]

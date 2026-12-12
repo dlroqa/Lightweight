@@ -10,6 +10,7 @@ import { Empty, ErrorState, Loading, Pill, Row } from "../components/Bits";
 import { TopBar } from "../components/Shell";
 import { usePoll } from "../hooks/usePoll";
 import { DownloadRow } from "./downloads/DownloadRow";
+import { StorageLocation } from "./downloads/StorageLocation";
 import {
   activePinned,
   awaitingCatalog,
@@ -1156,6 +1157,8 @@ function AddModel({
           </div>
         </div>
       </div>
+
+      <StorageLocation />
     </Card>
   );
 }

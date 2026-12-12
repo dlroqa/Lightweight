@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Download one small, pinned model from a real host through the desktop app.
 #
+# Then the same model is downloaded again from the product's pinned list into a
+# model storage location chosen on the Models page, and checked there; the
+# first copy must be left where it was. That is two transfers of ~100 MiB.
+#
 # The model is SmolLM2-135M-Instruct, Q4_K_M, from bartowski's GGUF repository
 # on Hugging Face (Apache-2.0, base model HuggingFaceTB/SmolLM2-135M-Instruct),
 # pinned to an exact repository commit and checked against the file's sha256 —
@@ -86,10 +90,14 @@ export HERMES_ROUTER_PORT="$((GATEWAY_PORT + 1))"
 export HERMES_BIN="$PWD/target/debug/hermes"
 export HERMES_WEB_ROOT="$PWD/frontend/dist"
 mkdir -p "$HERMES_GATEWAY_HOME"
+# The model storage location the test chooses for the pinned download: outside
+# the app's data directory, as a mounted drive would be, and under $WORK.
+STORAGE_ROOT="$WORK/storage"
+mkdir -p "$STORAGE_ROOT"
 
 rc=0
 ELECTRON_BIN="$ELECTRON_BIN" APP_DIR="$PWD/apps/desktop" GATEWAY_PORT="$GATEWAY_PORT" \
-  OUT_DIR="$OUT_DIR" node e2e/desktop-real-host.mjs || rc=$?
+  OUT_DIR="$OUT_DIR" STORAGE_ROOT="$STORAGE_ROOT" node e2e/desktop-real-host.mjs || rc=$?
 
 # The summary says what was observed, in the run's own words.
 node -e '
@@ -111,6 +119,8 @@ node -e '
     `| Intermediate progress observed in the Models table | ${yes(r.ui.intermediate)} |`,
     `| Catalog entry | ${r.catalog ? `${r.catalog.id}, ${r.catalog.bytes} bytes, ${r.catalog.integrity}` : "none"} |`,
     `| Installed row in the Models table | ${yes(r.installedRow)} |`,
+    `| Pinned download into a chosen storage location | **${r.pinned?.outcome ?? "not run"}**${r.pinned?.path ? ` — \`${r.pinned.path}\`` : ""} |`,
+    `| Earlier file left in place after the location changed | ${r.pinned?.linkFileKept === null || r.pinned?.linkFileKept === undefined ? "—" : yes(r.pinned.linkFileKept)} |`,
     "",
     "An intermediate state that was not observed is reported as such, not as verified: a fast transfer can finish between two polls.",
   ];

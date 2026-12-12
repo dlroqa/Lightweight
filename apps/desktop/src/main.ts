@@ -28,6 +28,7 @@ import {
   nativeImage,
   shell,
   type NativeImage,
+  type OpenDialogOptions,
 } from "electron";
 
 import {
@@ -36,6 +37,7 @@ import {
   resolveBinary,
   type GatewayState,
 } from "./gateway.ts";
+import { pickedDirectory, sameMachine } from "./storage.ts";
 import {
   ROUTER_DEFAULT_PORT,
   RouterSupervisor,
@@ -584,6 +586,24 @@ async function start(): Promise<void> {
 // The panel asks for this once, to show what it is attached to.
 ipcMain.handle("gateway:current", () => supervisor.current());
 ipcMain.handle("gateway:restart", () => supervisor.restart());
+
+// The Models page's storage location control. The picker is offered by the
+// panel only after `storage:same-machine` has said yes, so it browses the
+// machine the gateway saves on; the gateway validates whatever comes back.
+ipcMain.handle("storage:same-machine", (_event, instance: unknown) => sameMachine(instance));
+ipcMain.handle("storage:pick-directory", async (event, defaultPath: unknown) => {
+  const owner = BrowserWindow.fromWebContents(event.sender) ?? BrowserWindow.getFocusedWindow();
+  const options: OpenDialogOptions = {
+    title: "Choose the model storage location",
+    buttonLabel: "Choose",
+    properties: ["openDirectory", "createDirectory", "dontAddToRecent"],
+    ...(typeof defaultPath === "string" && defaultPath !== "" ? { defaultPath } : {}),
+  };
+  const result = owner
+    ? await dialog.showOpenDialog(owner, options)
+    : await dialog.showOpenDialog(options);
+  return pickedDirectory(result);
+});
 
 // Refuse before anything else, including before the app is ready.
 //

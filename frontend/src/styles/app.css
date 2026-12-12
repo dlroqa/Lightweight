@@ -946,3 +946,86 @@ textarea {
   font-size: 11px;
   color: var(--text-faint);
 }
+
+/* --- Models: the model storage location, under Add a model -------------- */
+.storage-location {
+  margin-top: var(--space-5, 20px);
+  padding-top: var(--space-5, 20px);
+  border-top: 1px solid var(--rule);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.storage-location__label {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.storage-location__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+/* Wide, and the first thing to give way; the buttons wrap below it on a
+   narrow window instead of being clipped. */
+.storage-location__input {
+  flex: 1 1 260px;
+  min-width: 220px;
+  width: auto;
+  background: var(--surface-solid);
+}
+
+/* Opaque, like the editable field: only the text says it is read-only. */
+.storage-location__input[readonly] {
+  background: var(--surface-solid);
+  color: var(--text-soft);
+  cursor: default;
+}
+
+.storage-location__row .btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.storage-location__help {
+  color: var(--text-soft);
+}
+
+.storage-location__meta {
+  overflow-wrap: anywhere;
+}
+
+.storage-location__meta code {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 12px;
+}
+
+.storage-location__notice {
+  overflow-wrap: anywhere;
+}
+
+/* A text-styled action inside a line of help text. */
+.link-button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.link-button:hover:not(:disabled) {
+  text-decoration: underline;
+}
+
+.link-button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}

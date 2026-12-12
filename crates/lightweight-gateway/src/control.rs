@@ -1063,7 +1063,8 @@ pub async fn describe_gateway(state: &GatewayState) -> GatewayReport {
         queue: state.scheduler().snapshot(),
         paths: config.paths.as_ref().map(|paths| PathsReport {
             data: paths.data_dir().to_path_buf(),
-            models: paths.models_dir(),
+            // Where downloads go now; the default unless an operator chose.
+            models: crate::storage::effective_models_dir(paths),
             logs: paths.logs_dir(),
         }),
     }

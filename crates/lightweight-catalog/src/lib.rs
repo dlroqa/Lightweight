@@ -26,6 +26,7 @@ pub mod hf;
 pub mod install;
 pub mod manifest;
 pub mod record;
+pub mod storage;
 pub mod store;
 
 pub use alias::{ModelSelector, validate_alias};
@@ -33,4 +34,5 @@ pub use error::CatalogError;
 pub use install::{AddModel, InstallProgress, Installer, Plan, Scanned, read_header};
 pub use manifest::CatalogModel;
 pub use record::{InstalledModel, Integrity, Source};
+pub use storage::{Destination, StorageProblem};
 pub use store::CatalogStore;

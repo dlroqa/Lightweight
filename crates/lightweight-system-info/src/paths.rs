@@ -190,6 +190,25 @@ impl DataPaths {
         self.config.join("api-keys.json")
     }
 
+    /// Where downloaded models go, when an operator has chosen somewhere other
+    /// than [`Self::models_dir`].
+    ///
+    /// A file of its own, under the config root, for the reason the api config
+    /// is one: it is an administrative decision about this machine's disks,
+    /// not a panel preference, and keeping it out of `settings.json` means the
+    /// file a user is told to paste into a bug report does not change the
+    /// directory the gateway writes gigabytes into. Absent means "the default".
+    pub fn storage_config_file(&self) -> PathBuf {
+        self.config.join("storage.json")
+    }
+
+    /// A random id the running gateway writes so that a desktop shell can
+    /// prove it shares this machine's filesystem before offering a local
+    /// directory picker. Holds nothing secret: it is regenerated at every start.
+    pub fn gateway_instance_file(&self) -> PathBuf {
+        self.config.join("gateway-instance")
+    }
+
     /// The model catalog: what is installed, its metadata and its digests.
     pub fn catalog_file(&self) -> PathBuf {
         self.data.join("catalog.json")
@@ -270,6 +289,24 @@ mod tests {
         assert_eq!(paths.data_dir(), Path::new("/tmp/profile/data"));
         assert_eq!(paths.config_dir(), Path::new("/tmp/profile/config"));
         assert_eq!(paths.cache_dir(), Path::new("/tmp/profile/cache"));
+    }
+
+    #[test]
+    fn the_storage_choice_is_configuration_kept_apart_from_settings() {
+        let paths = DataPaths::rooted_at("/tmp/profile");
+        assert!(paths.storage_config_file().starts_with(paths.config_dir()));
+        assert_ne!(paths.storage_config_file(), paths.settings_file());
+        assert_ne!(paths.storage_config_file(), paths.api_config_file());
+        assert!(
+            paths
+                .gateway_instance_file()
+                .starts_with(paths.config_dir())
+        );
+        assert_eq!(
+            paths.gateway_instance_file().file_name(),
+            Some(std::ffi::OsStr::new("gateway-instance")),
+            "the desktop shell accepts exactly this file name"
+        );
     }
 
     #[test]

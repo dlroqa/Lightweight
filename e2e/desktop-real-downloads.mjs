@@ -19,15 +19,28 @@
 // The scenario runs once per theme, each pass with its own file names, so each
 // theme gets a screenshot of every state.
 //
+// Each pass ends by choosing a model storage location with the Models page's
+// own control (Browse, with the native dialog answered by the test, then Save
+// location) in a fresh temporary directory, and following a real download into
+// it: the partial file there, cancel and resume, the setting changed back while
+// the job runs (the job keeps its destination), the catalog's path, and the
+// earlier model left where it was. Invalid and unwritable locations are refused
+// on screen. Finally the app is relaunched on the same data directory to prove
+// the setting persists. Screenshots: storage-<theme>[-min].png and
+// storage-error-*.png (with -section crops), storage-after-restart.png.
+//
 // Environment: ELECTRON_BIN, APP_DIR, GATEWAY_PORT, OUT_DIR, CERT_DIR (ca.pem,
-// host.key, host.pem, untrusted.key, untrusted.pem), FIXTURE (a GGUF), and the
+// host.key, host.pem, untrusted.key, untrusted.pem), FIXTURE (a GGUF),
+// STORAGE_ROOT (where the chosen storage directories are made; default the
+// system temporary directory, never under the app's data directory), and the
 // app's own environment (HERMES_GATEWAY_HOME, HERMES_PORT, HERMES_BIN,
 // HERMES_WEB_ROOT, SSL_CERT_FILE) passed through.
 
 import { createHash } from "node:crypto";
 import { createWriteStream } from "node:fs";
-import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, sep } from "node:path";
 import { _electron as electron } from "playwright";
 
 import { ControlledHost } from "./controlled-host.mjs";
@@ -47,6 +60,9 @@ const FIXTURE = required("FIXTURE");
 const HOME = required("HERMES_GATEWAY_HOME");
 required("SSL_CERT_FILE");
 const TIMEOUT = Number(process.env.RENDER_SETTLE_MS ?? 30000);
+// Where the chosen storage directories are made: outside the app's data
+// directory, as a mounted drive would be.
+const STORAGE_ROOT = process.env.STORAGE_ROOT ?? tmpdir();
 
 // A stand-in for a token in a link's query string. It must never reach the
 // job list, the catalog, the panel or a log.
@@ -156,7 +172,7 @@ async function main() {
   const log = createWriteStream(join(OUT_DIR, "desktop-real-downloads.log"));
   const env = { ...process.env };
   delete env.ELECTRON_RUN_AS_NODE;
-  for (const own of ["ELECTRON_BIN", "APP_DIR", "GATEWAY_PORT", "OUT_DIR", "CERT_DIR", "FIXTURE"]) delete env[own];
+  for (const own of ["ELECTRON_BIN", "APP_DIR", "GATEWAY_PORT", "OUT_DIR", "CERT_DIR", "FIXTURE", "STORAGE_ROOT"]) delete env[own];
 
   console.log("== desktop: real downloads from a controlled https host ==");
   const app = await electron.launch({ executablePath: ELECTRON_BIN, args: [APP_DIR], env, timeout: TIMEOUT * 2 });
@@ -165,6 +181,7 @@ async function main() {
 
   let sampling = true;
   let page;
+  let persistDir = null;
   const samplers = [];
   try {
     page = await app.firstWindow({ timeout: TIMEOUT * 2 });
@@ -212,6 +229,11 @@ async function main() {
       check(colour === PAINTED[theme], `${theme}: the panel painted the ${theme} theme (--text ${colour})`);
     }
 
+    // A location saved now must still be the setting after a restart.
+    persistDir = await mkdtemp(join(STORAGE_ROOT, "lw-storage-persist-"));
+    const saved = await putStorage(persistDir);
+    check(saved.status === 200 && saved.json?.custom === persistDir, `a location saved before a restart is accepted (${saved.status})`);
+
     // Nothing anywhere repeats the link's token: not the jobs, the catalog,
     // the panel's text, the app's log or any file the Gateway wrote.
     const exposed = [
@@ -242,6 +264,8 @@ async function main() {
     await untrusted.close();
     log.end();
   }
+
+  if (persistDir) await persistence(env, persistDir);
 
   // The app's log is checked after it has closed, so it is complete.
   const appLog = await readFile(join(OUT_DIR, "desktop-real-downloads.log"), "utf8").catch(() => "");
@@ -574,8 +598,229 @@ async function scenario({ app, page, host, untrusted, at, hostPort, untrustedPor
   await shoot("corrupt");
   await dismiss(corruptId);
 
+  // --- 8. a custom model storage location ----------------------------------
+  await storageScenario({ app, page, host, at, hostPort, fixture, digest, size, theme, T, shoot, row, pill, startFromPanel, newJob, downloading, rowShowsJob, settledAs, dismiss });
+
   check((await page.locator("tr.pending-row").count()) === 0, T("every outcome is settled and put away"));
   await shoot("final");
+}
+
+/** `GET /api/v1/gateway/storage`. */
+const storage = async () => (await api("/api/v1/gateway/storage")).json;
+/** `PUT /api/v1/gateway/storage` from this process, which is on the gateway's loopback. */
+const putStorage = (path) =>
+  api("/api/v1/gateway/storage", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ path }),
+  });
+const sha256Of = async (path) => createHash("sha256").update(await readFile(path)).digest("hex");
+const exists = (path) => stat(path).then(() => true, () => false);
+/** Whether `path` is inside `dir`, comparing the real paths of both. */
+async function inside(path, dir) {
+  const real = await realpath(dir).catch(() => dir);
+  return [dir, real].some((root) => path === root || path.startsWith(`${root}${sep}`));
+}
+
+/** Open the Add model form if it is closed; close it if asked. */
+async function addForm(page, open) {
+  const isOpen = (await page.locator("#model-url").count()) > 0;
+  if (isOpen !== open) await page.getByRole("button", { name: "Add model" }).click();
+  if (open) await page.locator("#storage-path").waitFor({ timeout: TIMEOUT });
+  else await page.locator("#model-url").waitFor({ state: "detached", timeout: TIMEOUT });
+}
+
+/**
+ * Choose a directory with the real Save location control, and watch a real
+ * download land there: its partial file, cancel and resume, a setting changed
+ * mid-transfer, the catalog's path, and the models that were already installed.
+ * Ends with the default restored, so the next pass starts where this one did.
+ */
+async function storageScenario(ctx) {
+  const { app, page, host, at, hostPort, fixture, digest, size, theme, T, row, startFromPanel, newJob, downloading, rowShowsJob, settledAs, dismiss } = ctx;
+  const section = page.locator("section.storage-location");
+  const shot = async (name) => {
+    await section.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: join(OUT_DIR, `${name}.png`) });
+    await section.screenshot({ path: join(OUT_DIR, `${name}-section.png`) });
+  };
+  const danger = section.locator(".notice--danger");
+  const info = section.locator(".notice--info");
+
+  const custom = await mkdtemp(join(STORAGE_ROOT, `lw-storage-${theme}-`));
+  const before = await storage();
+  check(before?.custom === null, T(`the storage location starts at the default (${before?.effective})`));
+  check(typeof before?.effective === "string" && (await inside(before.effective, HOME)), T("the default location is under the app's own data directory"));
+  const earlier = (await models()).find((model) => model.alias === `e2e-known-${theme}`);
+  check(!!earlier && (await inside(earlier.path, HOME)), T(`a model downloaded earlier sits in the default location (${earlier?.path})`));
+
+  await addForm(page, true);
+  await waitFor(T("the field shows the effective location"), async () => (await page.locator("#storage-path").inputValue()) === before.effective || (await page.locator("#storage-path").inputValue()));
+  check((await page.locator("#storage-path").getAttribute("placeholder")) === "/mnt/model-storage", T("the placeholder is only an example"));
+  check((await section.getByText("Future downloads are saved here. Existing models stay in place.", { exact: true }).count()) === 1, T("the helper text says what the setting does"));
+
+  // A relative path: refused, in words, and nothing is saved.
+  await page.locator("#storage-path").fill("relative/models");
+  await page.getByRole("button", { name: "Save location" }).click();
+  check(await waitFor(T("a relative path is refused on screen"), async () => (await danger.count()) > 0 || "no error shown"), T("a relative path is refused with a visible error"));
+  const relative = await putStorage("relative/models");
+  check(relative.status === 400 && relative.json?.error?.code === "storage_path_not_absolute", T(`the gateway refuses it as storage_path_not_absolute (${relative.status} ${relative.json?.error?.code})`));
+  check((await storage()).custom === null, T("a refused path is not saved"));
+  await shot(`storage-error-relative-${theme}`);
+
+  // A directory the gateway cannot write to.
+  if (process.getuid?.() === 0) {
+    console.log(`  ${theme}: running as root, so a read-only directory is writable; the unwritable check is skipped`);
+  } else {
+    const locked = await mkdtemp(join(STORAGE_ROOT, `lw-locked-${theme}-`));
+    await chmod(locked, 0o555);
+    await page.locator("#storage-path").fill(locked);
+    await page.getByRole("button", { name: "Save location" }).click();
+    check(await waitFor(T("an unwritable directory is refused on screen"), async () => /writ/i.test((await danger.allInnerTexts()).join(" ")) || (await danger.allInnerTexts()).join(" | ")), T("an unwritable directory is refused with a visible error"));
+    const refused = await putStorage(locked);
+    check(refused.status === 400 && refused.json?.error?.code === "storage_path_not_writable", T(`the gateway refuses it as storage_path_not_writable (${refused.status} ${refused.json?.error?.code})`));
+    check((await storage()).custom === null, T("an unwritable path is not saved"));
+    await shot(`storage-error-unwritable-${theme}`);
+    await chmod(locked, 0o755);
+    await rm(locked, { recursive: true, force: true });
+  }
+
+  // Browse: the app started its own Gateway, so the shell can prove it shares
+  // the Gateway's machine and offers the picker. The native dialog is replaced
+  // with one that answers the test's directory; everything after is real.
+  await app.evaluate(({ dialog }, dir) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [dir] });
+  }, custom);
+  const browse = section.getByRole("button", { name: "Browse" });
+  check(await waitFor(T("Browse is offered for a Gateway on this machine"), async () => (await browse.count()) === 1 || "no Browse button"), T("Browse is offered when the Gateway runs on this machine"));
+  await browse.click();
+  await waitFor(T("the picked directory fills the field"), async () => (await page.locator("#storage-path").inputValue()) === custom || (await page.locator("#storage-path").inputValue()));
+  await page.getByRole("button", { name: "Save location" }).click();
+  check(await waitFor(T("the save is confirmed"), async () => (await info.count()) === 1 || (await danger.allInnerTexts()).join(" | ") || "nothing yet"), T("Save location confirms the new location"));
+  const chosen = await storage();
+  check(chosen?.custom === custom && chosen?.effective === custom, T(`the Gateway now saves downloads in the chosen directory (${chosen?.effective})`));
+  check(chosen?.state === "ok", T(`the chosen directory is usable (${chosen?.state})`));
+  check(chosen?.staging === join(custom, ".lightweight-partial"), T(`partial downloads are kept inside it (${chosen?.staging})`));
+  await shot(`storage-${theme}`);
+
+  // The smallest window the app allows: nothing in the control is clipped.
+  await resizeMain(app, 960, 640);
+  await waitFor(T("the window shrinks to its minimum"), async () => (await page.evaluate(() => window.innerWidth)) <= 960 || "still wide");
+  await section.scrollIntoViewIfNeeded();
+  const fit = await section.evaluate((el) => {
+    const box = el.getBoundingClientRect();
+    const controls = [...el.querySelectorAll("input, button")].map((c) => c.getBoundingClientRect());
+    return {
+      clipped: controls.some((r) => r.width === 0 || r.right > box.right + 1 || r.left < box.left - 1),
+      overflow: el.scrollWidth > el.clientWidth + 1,
+      input: Math.round(el.querySelector("#storage-path").getBoundingClientRect().width),
+    };
+  });
+  check(!fit.clipped && !fit.overflow, T(`at 960×640 no storage control is clipped (${JSON.stringify(fit)})`));
+  check(fit.input >= 200, T(`at 960×640 the path field keeps a usable width (${fit.input}px)`));
+  await shot(`storage-${theme}-min`);
+  await resizeMain(app, 1440, 900);
+  await addForm(page, false);
+
+  // A real download into it, held part-way.
+  const path = `/m/custom-${theme}.gguf`;
+  const file = `custom-${theme}.gguf`;
+  const alias = `e2e-custom-${theme}`;
+  const part = Math.floor(size * 0.3);
+  const staged = join(custom, ".lightweight-partial", `${file}.part`);
+  host.route(path, fixture, { allowed: part });
+  await startFromPanel({ url: at(hostPort, path), sha256: digest, alias });
+  const firstId = await newJob(file);
+  await host.until("30% to be sent", () => host.requestsFor(path)[0]?.sent === part, TIMEOUT);
+  check(await waitFor(T("the row shows the job's progress for the custom location"), () => rowShowsJob(firstId)), T("the progress row works for a download into the chosen directory"));
+  check(await waitFor(T("the partial file is in the chosen directory"), async () => (await exists(staged)) || "not there"), T(`the partial download is kept in the chosen directory (${staged})`));
+  check((await partialOf(file)) === null, T("and not in the default location"));
+  await page.screenshot({ path: join(OUT_DIR, `storage-downloading-${theme}.png`) });
+
+  // Cancel: the partial stays where it is.
+  await row(firstId).getByRole("button", { name: /^Cancel the download of / }).click();
+  check(await waitFor(T("the custom-location download is cancelled"), settledAs(firstId, "cancelled")), T("Cancel stops a download into the chosen directory"));
+  const kept = (await stat(staged).catch(() => ({ size: 0 }))).size;
+  check(kept > 0 && kept <= part, T(`the partial file stays in the chosen directory after Cancel (${kept} bytes)`));
+  await dismiss(firstId);
+
+  // Resume, and change the setting while it runs: the job keeps its destination.
+  const most = Math.floor(size * 0.7);
+  host.allow(path, most);
+  await startFromPanel({ url: at(hostPort, path), sha256: digest, alias });
+  const resumeId = await newJob(file);
+  await host.until("the resumed request", () => host.requestsFor(path).length === 2, TIMEOUT);
+  const again = host.requestsFor(path)[1];
+  check(again.range === `bytes=${kept}-` && again.status === 206, T(`the retry resumes from the partial in the chosen directory (${again.range}, ${again.status})`));
+  await host.until("70% to be sent", () => host.requestsFor(path)[1]?.sent === most - kept, TIMEOUT);
+  await waitFor(T("the resumed job reports progress"), async () => ((await downloading(resumeId))?.downloaded ?? 0) > kept || "not yet");
+  const reset = await putStorage(null);
+  check(reset.status === 200 && reset.json?.custom === null, T(`the setting returns to the default while the download runs (${reset.status})`));
+  host.allow(path);
+  check(await waitFor(T("the resumed download succeeds"), settledAs(resumeId, "succeeded"), TIMEOUT * 2), T("the resumed download completes"));
+
+  const landed = join(custom, file);
+  check(await exists(landed), T(`the finished file is in the directory chosen when the job started (${landed})`));
+  check((await exists(landed)) && (await sha256Of(landed)) === digest, T("the file there is the exact bytes served (sha256 matches)"));
+  check(!(await exists(staged)), T("the partial file is gone once the model is in place"));
+  check(!(await walk(HOME)).some((p) => p.endsWith(`${sep}${file}`)), T("nothing was written to the default location, though the setting changed mid-transfer"));
+  const model = (await job(resumeId)).status.model;
+  const record = (await models()).find((entry) => entry.id === model);
+  check(!!record && (await inside(record.path, custom)), T(`the catalog records the file in the chosen directory (${record?.path})`));
+  check(record?.sha256 === digest && record?.verified === true, T("and records it as verified"));
+  const still = (await models()).find((entry) => entry.id === earlier?.id);
+  check(!!still && still.path === earlier?.path && still.state !== "missing", T(`the model installed earlier is untouched at its old path (${still?.path})`));
+  check((await storage()).custom === null, T("the default location applies to the next download"));
+  await waitFor(T("the finished custom-location row gives way"), async () => (await row(resumeId).count()) === 0);
+  await page.screenshot({ path: join(OUT_DIR, `storage-completed-${theme}.png`) });
+  return custom;
+}
+
+/**
+ * Relaunch the app on the same data directory: the Gateway it starts must
+ * still save downloads where the operator chose, the panel must show it, and
+ * the catalog must still list the models in that directory.
+ */
+async function persistence(env, dir) {
+  console.log("== desktop: the storage location survives a restart ==");
+  // The first app stopped the Gateway it started; the new one must start its
+  // own rather than attach to a survivor.
+  await waitFor("the first Gateway has stopped", () => fetch(`${GATEWAY}/health`).then(() => "still answering", () => true));
+  const log = createWriteStream(join(OUT_DIR, "desktop-real-downloads-restart.log"));
+  const app = await electron.launch({ executablePath: ELECTRON_BIN, args: [APP_DIR], env, timeout: TIMEOUT * 2 });
+  app.process().stdout?.pipe(log);
+  app.process().stderr?.pipe(log);
+  let page;
+  try {
+    page = await app.firstWindow({ timeout: TIMEOUT * 2 });
+    await page.waitForURL(`${GATEWAY}/**`, { timeout: TIMEOUT });
+    await page.getByText("Dashboard", { exact: true }).first().waitFor({ timeout: TIMEOUT });
+    const after = await storage();
+    check(after?.custom === dir && after?.effective === dir, `after a restart the Gateway still saves downloads in the chosen directory (${after?.effective})`);
+    await page.goto(`${GATEWAY}/#/models`, { waitUntil: "domcontentloaded" });
+    await page.getByText("Models", { exact: true }).first().waitFor({ timeout: TIMEOUT });
+    await addForm(page, true);
+    check(
+      await waitFor("the field shows the saved location after a restart", async () => (await page.locator("#storage-path").inputValue()) === dir || (await page.locator("#storage-path").inputValue())),
+      "after a restart the panel shows the saved location",
+    );
+    const placed = (await models()).filter((model) => model.alias?.startsWith("e2e-custom-"));
+    check(placed.length === 2, `the catalog still lists both models downloaded into a chosen directory (${placed.length})`);
+    for (const model of placed) {
+      check(model.state !== "missing" && (await exists(model.path)), `${model.alias} is still at ${model.path}`);
+    }
+    await page.locator("section.storage-location").scrollIntoViewIfNeeded();
+    await page.screenshot({ path: join(OUT_DIR, "storage-after-restart.png") });
+    const reset = await putStorage(null);
+    check(reset.status === 200 && reset.json?.custom === null, "the default location can be restored");
+  } catch (err) {
+    failures.push(err instanceof Error ? err.stack ?? err.message : String(err));
+    console.log(`  [FAIL] ${err}`);
+    await page?.screenshot({ path: join(OUT_DIR, "restart-failure.png") }).catch(() => {});
+  } finally {
+    await app.close().catch(() => {});
+    log.end();
+  }
 }
 
 /** Resize the Gateway's own window (the main window). */

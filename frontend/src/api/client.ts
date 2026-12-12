@@ -25,6 +25,7 @@ import type {
   ApiKeyView,
   CreatedKey,
   GatewayBindConfig,
+  StorageLocation,
   ApiKeyLimit,
   ModelDetail,
   PinnedModel,
@@ -335,6 +336,15 @@ export const api = {
       "/api/v1/gateway/config",
       { method: "PUT", body: JSON.stringify(body) },
     ),
+
+  /** Where downloaded models are saved, on the gateway's machine. */
+  storage: () => request<StorageLocation>("/api/v1/gateway/storage"),
+  /** Choose where future downloads are saved; `null` returns to the default. */
+  saveStorage: (path: string | null) =>
+    request<StorageLocation>("/api/v1/gateway/storage", {
+      method: "PUT",
+      body: JSON.stringify({ path }),
+    }),
 
   settings: () => request<Settings>("/api/v1/settings"),
   saveSettings: (settings: Settings) =>

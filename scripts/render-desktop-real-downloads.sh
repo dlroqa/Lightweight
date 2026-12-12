@@ -5,7 +5,10 @@
 # throwaway certificate authority for this run, and runs
 # `e2e/desktop-real-downloads.mjs`: the Electron app starts its own Gateway,
 # downloads are started from the Models page, and the Gateway's real downloader
-# fetches the GGUF over HTTPS from a host the test controls.
+# fetches the GGUF over HTTPS from a host the test controls. Each theme pass
+# also chooses a model storage location with the Models page's own control and
+# follows a download into it, and the app is relaunched to prove the setting
+# persists.
 #
 # TLS verification is not relaxed anywhere. The Gateway is pointed at this
 # run's CA with SSL_CERT_FILE, which its TLS stack (rustls-native-certs) reads
@@ -111,7 +114,11 @@ export HERMES_BIN="$PWD/target/debug/hermes"
 export HERMES_WEB_ROOT="$PWD/frontend/dist"
 export SSL_CERT_FILE="$CERT_DIR/ca.pem"
 mkdir -p "$HERMES_GATEWAY_HOME"
+# The model storage locations the test chooses: outside the app's data
+# directory, as a mounted drive would be, and under $WORK so they are cleaned up.
+STORAGE_ROOT="$WORK/storage"
+mkdir -p "$STORAGE_ROOT"
 
 ELECTRON_BIN="$ELECTRON_BIN" APP_DIR="$PWD/apps/desktop" GATEWAY_PORT="$GATEWAY_PORT" \
   OUT_DIR="$OUT_DIR" CERT_DIR="$CERT_DIR" FIXTURE="$WORK/fixture.gguf" \
-  node e2e/desktop-real-downloads.mjs
+  STORAGE_ROOT="$STORAGE_ROOT" node e2e/desktop-real-downloads.mjs
