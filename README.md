@@ -575,9 +575,12 @@ cloudflared tunnel run lightweight           # or: sudo cloudflared service inst
 **The supported configuration is exactly this one:** `cloudflared` on the same
 machine, an ingress rule whose `service` is `http://localhost:<port>` (or
 `http://127.0.0.1:<port>`) for a public hostname, and the gateway on loopback
-with `--behind-proxy`. Cloudflare's edge sets `CF-Connecting-IP` on every
-request it relays and overwrites any value a client sent, and that header is how
-the gateway tells a relayed request from a process on this machine.
+with `--behind-proxy`. Cloudflare's edge sets exactly one `CF-Connecting-IP`,
+the real client address, on every request it relays, and refuses outright
+(HTTP 403, error 1000) a request in which the client sent its own; that header
+is how the gateway tells a relayed request from a process on this machine.
+`X-Forwarded-For` is not a substitute: the edge appends to a client's value
+rather than replacing it, and passes `Forwarded` through untouched.
 
 With `--behind-proxy`, a loopback request is treated as relayed, so it always
 needs the key, even on the panel's `/api/v1` surface, and it never reaches the

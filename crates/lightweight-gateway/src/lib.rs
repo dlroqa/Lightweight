@@ -223,7 +223,8 @@ fn is_panel_management_path(path: &str) -> bool {
 /// to the gateway directly sends none of those and keeps its key-free access to
 /// the panel's surface; a local client that adds one only gives up its own
 /// exemption. The proxy must set (or overwrite) `CF-Connecting-IP` on every
-/// request it relays, as Cloudflare's does: a proxy that adds no header at all
+/// request it relays, as Cloudflare's edge does (it refuses a request whose
+/// client sent its own copy): a proxy that adds no header at all
 /// cannot be told from a local process, and is not supported. Without trust the
 /// headers are not consulted, as before, though seeing them is logged once.
 ///
