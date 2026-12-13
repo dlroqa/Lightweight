@@ -279,6 +279,9 @@ async function scenario({ app, page, host, at, theme, fixtures }) {
   const focused = () => page.evaluate(() => document.activeElement?.getAttribute("aria-label") ?? document.activeElement?.textContent?.trim() ?? "");
 
   async function openMenu(alias) {
+    // Centred, as a person scrolls to it: Playwright's own scrolling stops at
+    // the edge, where the sticky top bar covers the row.
+    await trigger(alias).evaluate((el) => el.scrollIntoView({ block: "center" }));
     await trigger(alias).click();
     await menu.waitFor({ timeout: TIMEOUT });
   }
