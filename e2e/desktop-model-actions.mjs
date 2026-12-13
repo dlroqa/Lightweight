@@ -228,6 +228,7 @@ async function scenario({ app, page, host, at, theme, fixtures }) {
     const started = await post("/api/v1/models/download", { url: at(`/m/${file}`), sha256: digest, alias });
     check(started.status === 202 || started.status === 200, T(`the download of ${file} starts (${started.status} ${started.text.slice(0, 160)})`));
     const id = started.json?.job;
+    if (id === undefined) return null;
     await waitFor(T(`${file} downloads`), async () => {
       const state = (await job(id)).status?.state;
       return state === "succeeded" ? true : JSON.stringify((await job(id)).status);
@@ -235,9 +236,11 @@ async function scenario({ app, page, host, at, theme, fixtures }) {
     return byAlias(alias);
   }
 
-  const spark = await download(`spark-${theme}.gguf`, sparkBytes, "Spark");
-  const keeper = await download(`keeper-${theme}.gguf`, keeperBytes, `Keeper-${theme}`);
-  const stuck = await download(`stuck-${theme}.gguf`, stuckBytes, "Stuck");
+  // File names never equal an alias: the Gateway refuses an alias that is
+  // another model's id, and an id is derived from the file name.
+  const spark = await download(`dl-spark-${theme}.gguf`, sparkBytes, "Spark");
+  const keeper = await download(`dl-keeper-${theme}.gguf`, keeperBytes, `Keeper-${theme}`);
+  const stuck = await download(`dl-stuck-${theme}.gguf`, stuckBytes, "Stuck");
   const importDir = await mkdtemp(join(IMPORT_ROOT, `lw-import-${theme}-`));
   const minePath = join(importDir, `mine-${theme}.gguf`);
   await writeFile(minePath, mineBytes);
