@@ -1423,7 +1423,7 @@ mod tests {
         use std::net::{Ipv4Addr, SocketAddr};
         let relayed = headers(&[
             ("cf-connecting-ip", "127.0.0.1"),
-            ("x-forwarded-for", "1.2.3.4"),
+            ("x-forwarded-for", "192.0.2.1"),
         ]);
         // Without trust nothing changes: the loopback socket stands.
         let loopback = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 9);
