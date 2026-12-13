@@ -1361,7 +1361,7 @@ mod tests {
     fn headers(pairs: &[(&'static str, &'static str)]) -> axum::http::HeaderMap {
         let mut map = axum::http::HeaderMap::new();
         for (name, value) in pairs {
-            map.append(*name, axum::http::HeaderValue::from_static(*value));
+            map.append(*name, axum::http::HeaderValue::from_static(value));
         }
         map
     }
