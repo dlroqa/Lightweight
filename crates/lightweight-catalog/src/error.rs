@@ -84,6 +84,92 @@ pub enum CatalogError {
     )]
     StorageConfigUnreadable { path: PathBuf, reason: String },
 
+    /// Deleting an imported model's file was asked for without the separate
+    /// confirmation an imported original needs. Nothing was changed.
+    #[error(
+        "{id} was imported, so {} is your original file, not a copy; deleting it needs explicit confirmation. Nothing was changed",
+        path.display()
+    )]
+    ImportedFileNeedsConfirmation { id: String, path: PathBuf },
+
+    /// The record no longer names the path the caller confirmed.
+    #[error(
+        "{id} now names {} rather than {}, the file that was confirmed; nothing was changed. Review the model and confirm again",
+        actual.display(),
+        expected.display()
+    )]
+    ModelPathChanged {
+        id: String,
+        expected: PathBuf,
+        actual: PathBuf,
+    },
+
+    /// Something other than a regular file is at the model's path.
+    #[error(
+        "{} is {what}, not the model file {id} recorded, so it was not deleted. Nothing was changed",
+        path.display()
+    )]
+    ModelFileNotRegular {
+        id: String,
+        path: PathBuf,
+        what: &'static str,
+    },
+
+    /// The file at the model's path is not the size the catalog recorded.
+    #[error(
+        "the file at {} is {actual_bytes} bytes, but {id} was recorded as {expected_bytes}; it has changed since it was added, so it was not deleted. Nothing was changed",
+        path.display()
+    )]
+    ModelFileChanged {
+        id: String,
+        path: PathBuf,
+        expected_bytes: u64,
+        actual_bytes: u64,
+    },
+
+    /// Another catalog record names the same file.
+    #[error(
+        "{} is also the file of {other}, so it was not deleted. Nothing was changed",
+        path.display()
+    )]
+    ModelFileShared {
+        id: String,
+        path: PathBuf,
+        other: String,
+    },
+
+    /// Neither the file nor its directory is there: most likely a drive that
+    /// is not connected.
+    #[error(
+        "the folder holding {} is not there (is its drive connected?), so whether the file still exists cannot be known. Nothing was changed",
+        path.display()
+    )]
+    ModelFileUnreachable { id: String, path: PathBuf },
+
+    /// The file could not be deleted. The record was not touched.
+    #[error(
+        "the file of {id} at {} could not be deleted ({reason}); the model is still installed and nothing was changed",
+        path.display()
+    )]
+    ModelFileNotDeleted {
+        id: String,
+        path: PathBuf,
+        reason: String,
+    },
+
+    /// The file was deleted, but the catalog could not be saved afterwards.
+    /// The record is kept, now pointing at a missing file; removing the model
+    /// again finishes the job.
+    #[error(
+        "the file of {id} at {} was deleted, but the catalog could not be saved ({reason}); {id} is still listed, as missing. Remove it again to finish",
+        path.display()
+    )]
+    ModelFileDeletedCatalogNotSaved {
+        id: String,
+        path: PathBuf,
+        reason: String,
+    },
+
     #[error(transparent)]
     Download(#[from] DownloadError),
 
@@ -125,6 +211,14 @@ impl Actionable for CatalogError {
                 _ => "storage_unavailable",
             },
             Self::StorageConfigUnreadable { .. } => "storage_config_unreadable",
+            Self::ImportedFileNeedsConfirmation { .. } => "imported_file_confirmation_required",
+            Self::ModelPathChanged { .. } => "model_path_changed",
+            Self::ModelFileNotRegular { .. } => "model_file_not_regular",
+            Self::ModelFileChanged { .. } => "model_file_changed",
+            Self::ModelFileShared { .. } => "model_file_shared",
+            Self::ModelFileUnreachable { .. } => "model_file_unreachable",
+            Self::ModelFileNotDeleted { .. } => "model_file_not_deleted",
+            Self::ModelFileDeletedCatalogNotSaved { .. } => "model_file_deleted_catalog_not_saved",
             Self::Download(err) => err.code(),
             Self::Io { .. } => "io_error",
         }
@@ -145,6 +239,17 @@ impl Actionable for CatalogError {
             // Not an error the caller can fix by retrying, and not a failure
             // either: unloading first is a real, ordered thing to do.
             Self::InUse { .. } => ErrorKind::InvalidRequest,
+            // Refusals made before anything changed: retrying unchanged is
+            // refused again, and the message says what would succeed.
+            Self::ImportedFileNeedsConfirmation { .. }
+            | Self::ModelPathChanged { .. }
+            | Self::ModelFileNotRegular { .. }
+            | Self::ModelFileChanged { .. }
+            | Self::ModelFileShared { .. }
+            | Self::ModelFileUnreachable { .. } => ErrorKind::InvalidRequest,
+            Self::ModelFileNotDeleted { .. } | Self::ModelFileDeletedCatalogNotSaved { .. } => {
+                ErrorKind::Internal
+            }
             Self::CatalogUnreadable { .. } | Self::Io { .. } => ErrorKind::Internal,
             // A precondition on this machine, like low memory: retrying
             // unchanged fails again, and the remedy says what would succeed.
@@ -201,6 +306,30 @@ impl Actionable for CatalogError {
                     },
                 )]
             }
+            Self::ModelFileShared { .. }
+            | Self::ModelFileNotRegular { .. }
+            | Self::ModelFileChanged { .. }
+            | Self::ModelFileUnreachable { .. } => vec![Remedy::new(
+                "Remove it from the list only, keeping the file, or deal with the file yourself",
+                RemedyAction::OpenSettings {
+                    section: SettingsSection::Models,
+                },
+            )],
+            Self::ModelFileNotDeleted { path, .. } => vec![Remedy::new(
+                format!(
+                    "Check that {} is writable and not open in another program, then try again",
+                    path.parent().unwrap_or(path.as_path()).display()
+                ),
+                RemedyAction::OpenSettings {
+                    section: SettingsSection::Models,
+                },
+            )],
+            Self::ModelFileDeletedCatalogNotSaved { .. } => vec![Remedy::new(
+                "Remove the model again to finish",
+                RemedyAction::OpenSettings {
+                    section: SettingsSection::Models,
+                },
+            )],
             Self::Download(err) => err.remedies(),
             _ => Vec::new(),
         }
