@@ -3757,3 +3757,10 @@ model** (a confirmation that says what happens to the file).
   state is simulated (no engine on the runner). The failure is real: a
   read-only models directory. Screens are in the `desktop-model-action-screens`
   artifact.
+- **Phantom rows.** Fixed with this work: a deleted model's finished job no
+  longer shows it as "Adding to your models" (`downloadModel.ts` `gone`). It is
+  checked only for jobs whose model this window saw listed, or that had finished
+  before the window saw them run.
+- **CI.** All 16 checks green on `c2bf66d`: check 49118356238, render
+  49118356221 (desktop model actions: 160+ checks, 0 failed), smoke 49118356229,
+  engine 49118356228. Not merged; needs approval.

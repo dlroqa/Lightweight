@@ -63,6 +63,11 @@ All notable changes to this project are documented in this file.
   saved no longer drops the model from memory. A file another catalog entry
   still names is never deleted.
 
+- **A deleted model no longer comes back as "Adding to your models".** Its
+  finished download was still listed, so the Models table showed it as
+  arriving again. A download watched to its end still shows *Adding* until
+  the list holds it.
+
 - **A finished download could overwrite a file it did not own.** A download
   was renamed over any file already holding its name in the models directory.
   It now claims the name atomically and steps around a file the catalog does
