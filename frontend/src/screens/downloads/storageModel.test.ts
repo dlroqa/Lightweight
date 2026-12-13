@@ -5,7 +5,13 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import type { StorageLocation } from "../../api/types.ts";
-import { browseOffered, isLoopbackHost, storageSummary } from "./storageModel.ts";
+import {
+  browseOffered,
+  fileBrowseOffered,
+  importPathNote,
+  isLoopbackHost,
+  storageSummary,
+} from "./storageModel.ts";
 
 const base: StorageLocation = {
   effective: "/var/lib/op/.local/share/lightweight/models",
@@ -55,5 +61,33 @@ describe("isLoopbackHost", () => {
   it("recognises loopback names only", () => {
     for (const host of ["127.0.0.1", "localhost", "::1", "[::1]", "127.0.0.2"]) assert.equal(isLoopbackHost(host), true, host);
     for (const host of ["192.0.2.10", "gateway.example", "10.0.0.1"]) assert.equal(isLoopbackHost(host), false, host);
+  });
+});
+
+describe("fileBrowseOffered", () => {
+  it("needs the shell, its file picker and the same-machine proof", () => {
+    const all = { shellPresent: true, canPickFile: true, sameMachine: true };
+    assert.equal(fileBrowseOffered(all), true);
+    for (const key of Object.keys(all) as (keyof typeof all)[]) {
+      assert.equal(fileBrowseOffered({ ...all, [key]: false }), false, key);
+    }
+  });
+});
+
+describe("importPathNote", () => {
+  const local = { shellPresent: false, hostname: "127.0.0.1", host: "127.0.0.1:8080" };
+  it("says nothing when Browse is offered", () => {
+    assert.equal(importPathNote({ ...local, browseOffered: true }), null);
+  });
+  it("asks for a path on this machine in a browser on loopback", () => {
+    assert.match(importPathNote({ ...local, browseOffered: false }) ?? "", /on this machine/);
+  });
+  it("names the gateway's machine for a remote gateway", () => {
+    const note = importPathNote({ browseOffered: false, shellPresent: false, hostname: "gw.example", host: "gw.example:8080" });
+    assert.match(note ?? "", /gateway's machine \(gw\.example:8080\)/);
+  });
+  it("names the gateway's machine in the shell without the proof (a tunnel)", () => {
+    const note = importPathNote({ ...local, browseOffered: false, shellPresent: true });
+    assert.match(note ?? "", /gateway's machine \(127\.0\.0\.1:8080\), not this computer/);
   });
 });

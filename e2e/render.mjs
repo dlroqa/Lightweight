@@ -192,6 +192,20 @@ async function main() {
       if ((await storagePage.getByRole("button", { name: "Browse" }).count()) !== 0) fail("a plain browser is offered Browse");
       if ((await storagePage.getByRole("button", { name: "Save location" }).count()) !== 1) fail("no Save location button");
       if ((await storagePage.locator("#storage-path").getAttribute("placeholder")) !== "/mnt/model-storage") fail("the placeholder is not /mnt/model-storage");
+      // Add a model, laid out as in the mockup: the link and the import at the
+      // top, the storage location below them; no pinned list.
+      const card = storagePage.locator("section.add-model");
+      for (const name of ["Pinned models", "SmolLM2 135M Instruct", "LFM2 1.2B", "Qwen3 1.7B", "Gemma 3 1B Instruct"]) {
+        if ((await card.getByText(name, { exact: false }).count()) !== 0) fail(`Add a model still shows “${name}”`);
+      }
+      const order = await storagePage.evaluate(() => {
+        const top = (selector) => document.querySelector(selector)?.getBoundingClientRect().top ?? NaN;
+        return { link: top("#model-url"), path: top("#model-path"), storage: top("#storage-path") };
+      });
+      if (!(Math.abs(order.link - order.path) < 2 && order.storage > order.path)) fail(`the link and import are not side by side above the storage location (${JSON.stringify(order)})`);
+      const note = await storagePage.locator("#model-path-help").innerText();
+      if (!/Enter the full path of a \.gguf file on this machine\./.test(note)) fail(`the import note does not say where the path is (“${note}”)`);
+      if (!/registered where it lies and hashed in place; it is not\s+copied/.test(note)) fail("the import note no longer says the file is not copied");
       for (const [width, height, suffix] of [[1440, 900, ""], [960, 640, "-960x640"]]) {
         await storagePage.setViewportSize({ width, height });
         await section.scrollIntoViewIfNeeded();
@@ -205,6 +219,17 @@ async function main() {
         });
         if (fit.clipped || fit.overflow) fail(`at ${width}×${height} a control is clipped (${JSON.stringify(fit)})`);
         await section.screenshot({ path: `${OUT_DIR}/models-storage-${theme}${suffix}.png` });
+        const cardFit = await card.evaluate((el) => {
+          const box = el.getBoundingClientRect();
+          const clipped = [...el.querySelectorAll("input, button")].some((c) => {
+            const r = c.getBoundingClientRect();
+            return r.width === 0 || r.right > box.right + 1 || r.left < box.left - 1;
+          });
+          return { clipped, overflow: el.scrollWidth > el.clientWidth + 1 };
+        });
+        if (cardFit.clipped || cardFit.overflow) fail(`at ${width}×${height} an Add a model control is clipped (${JSON.stringify(cardFit)})`);
+        await card.scrollIntoViewIfNeeded();
+        await card.screenshot({ path: `${OUT_DIR}/models-add-${theme}${suffix}.png` });
       }
       console.log(`  [${failures.some((f) => f.startsWith(`storage (${theme})`)) ? "FAIL" : "ok"}] model storage location (${theme})`);
     } catch (err) {

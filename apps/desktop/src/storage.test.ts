@@ -12,7 +12,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
-import { MARKER_NAME, isInstance, pickedDirectory, sameMachine } from "./storage.ts";
+import {
+  MARKER_NAME,
+  MODEL_FILE_FILTERS,
+  isInstance,
+  pickedDirectory,
+  pickedModelFile,
+  pickerDefaultPath,
+  sameMachine,
+} from "./storage.ts";
 
 const ID = "0123456789abcdef0123456789abcdef";
 
@@ -74,5 +82,29 @@ describe("pickedDirectory", () => {
     assert.equal(pickedDirectory({ canceled: true, filePaths: ["/a"] }), null);
     assert.equal(pickedDirectory({ canceled: false, filePaths: [] }), null);
     assert.equal(pickedDirectory({ canceled: false, filePaths: ["/mnt/models"] }), "/mnt/models");
+  });
+});
+
+describe("pickedModelFile", () => {
+  it("returns the chosen absolute file or null", () => {
+    assert.equal(pickedModelFile({ canceled: true, filePaths: ["/m/a.gguf"] }), null);
+    assert.equal(pickedModelFile({ canceled: false, filePaths: [] }), null);
+    assert.equal(pickedModelFile({ canceled: false, filePaths: ["a.gguf"] }), null);
+    const chosen = join(tmpdir(), "models", "a.gguf");
+    assert.equal(pickedModelFile({ canceled: false, filePaths: [chosen] }), chosen);
+  });
+
+  it("filters for .gguf files", () => {
+    assert.deepEqual(MODEL_FILE_FILTERS, [{ name: "GGUF models", extensions: ["gguf"] }]);
+  });
+});
+
+describe("pickerDefaultPath", () => {
+  it("passes on only a sane absolute path", () => {
+    const dir = join(tmpdir(), "models");
+    assert.equal(pickerDefaultPath(dir), dir);
+    for (const bad of [undefined, null, 7, {}, "", "relative/a.gguf", `${dir}\0x`, `/${"a".repeat(5000)}`]) {
+      assert.equal(pickerDefaultPath(bad), undefined, JSON.stringify(bad));
+    }
   });
 });

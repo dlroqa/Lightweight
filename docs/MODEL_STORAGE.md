@@ -44,6 +44,24 @@ this keeps working exactly as before.
 Nothing is moved, deleted or re-registered when the setting changes. To move an
 existing model, copy it yourself and import it from the new place.
 
+### Importing a file, and the pinned models
+
+The Models page's *Add a model* card offers a direct `.gguf` link and
+**Import a file already on this machine**. The import path has its own
+**Browse** (a native file picker filtered to `.gguf`), offered under the same
+same-machine proof as the storage location's. Cancelling the picker leaves the
+field as it was, and a path can always be typed. In a browser, or for a gateway
+the window cannot prove is local (an SSH tunnel, say), there is no picker and
+the path is the gateway's. The gateway validates every import, picked or typed:
+the file must exist and be GGUF by its header, whatever its name. An imported
+file is registered and hashed where it lies; it is not copied into the storage
+location.
+
+The pinned models are no longer listed on that page. They are still offered by
+`hermes models available` / `hermes models add <id>` and by
+`GET /api/v1/catalog` / `POST /api/v1/models/download` with `{"id": ...}`, and
+they download into the storage location like any other download.
+
 ## What is checked, and what is refused
 
 A path is accepted only if it:

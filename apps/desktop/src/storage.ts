@@ -82,3 +82,34 @@ export function pickedDirectory(result: { canceled: boolean; filePaths: string[]
   const [first] = result.filePaths;
   return typeof first === "string" && first !== "" ? first : null;
 }
+
+/** The longest default path the pickers pass on to the native dialog. */
+const MAX_DEFAULT_PATH = 4096;
+
+/**
+ * A renderer-supplied starting point for a picker, or `undefined` to let the
+ * dialog choose. Only an absolute path of sane length without NULs is passed
+ * on; it only positions the dialog and is never read or opened by the shell.
+ */
+export function pickerDefaultPath(value: unknown): string | undefined {
+  if (typeof value !== "string" || value === "" || value.length > MAX_DEFAULT_PATH) return undefined;
+  if (value.includes("\0") || !isAbsolute(value)) return undefined;
+  return value;
+}
+
+/** The file name extensions the model picker offers. */
+export const MODEL_FILE_FILTERS = [{ name: "GGUF models", extensions: ["gguf"] }];
+
+/**
+ * The model file the user picked, or `null` when they cancelled.
+ *
+ * Only the path goes back to the panel: the shell never opens or reads the
+ * file. A relative path (no native dialog returns one) is treated as nothing
+ * picked. The gateway still validates the file when it is imported: that it
+ * exists, and that it is a GGUF model by its header, not by its name.
+ */
+export function pickedModelFile(result: { canceled: boolean; filePaths: string[] }): string | null {
+  if (result.canceled) return null;
+  const [first] = result.filePaths;
+  return typeof first === "string" && first !== "" && isAbsolute(first) ? first : null;
+}

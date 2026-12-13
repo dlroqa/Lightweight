@@ -237,8 +237,8 @@ async function main() {
 }
 
 /**
- * The pinned model, downloaded from the pinned list into a model storage
- * location chosen with the Models page's own control.
+ * The pinned model, downloaded by its pinned id (the API, as the CLI does) into
+ * a model storage location chosen with the Models page's own control.
  *
  * The link download above put the same file in the default location under the
  * same id, so its catalog record is removed first — the file itself is kept,
@@ -264,9 +264,20 @@ async function pinnedIntoCustomStorage(page, linked) {
     await page.locator("section.storage-location").scrollIntoViewIfNeeded();
     await page.screenshot({ path: join(OUT_DIR, "real-host-storage-dark.png") });
 
-    const offered = page.locator("tr", { hasText: PINNED_NAME }).getByRole("button", { name: "Download", exact: true });
-    await offered.waitFor({ timeout: TIMEOUT });
-    await offered.click();
+    // The Models page no longer lists the pinned models; the pinned catalog
+    // and its download are still the Gateway's, so the download is started
+    // through the API by id, exactly as the CLI does, and followed in the page.
+    const catalog = await api("/api/v1/catalog");
+    const entry = (catalog.data ?? []).find((m) => m.id === PINNED_ID);
+    check(entry?.name === PINNED_NAME, `the pinned catalog still offers ${PINNED_NAME} (${entry?.name})`);
+    check((await page.locator("section.add-model").getByText(PINNED_NAME).count()) === 0, "the Models page does not list it");
+    const started = await api("/api/v1/models/download", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: PINNED_ID }),
+    });
+    check(typeof started.job === "number", `the pinned download is accepted (${JSON.stringify(started)})`);
+    await page.getByRole("button", { name: "Add model" }).click();
     await page.locator("#model-url").waitFor({ state: "detached", timeout: TIMEOUT });
     pinned.outcome = "running";
 

@@ -25,7 +25,9 @@
 // it: the partial file there, cancel and resume, the setting changed back while
 // the job runs (the job keeps its destination), the catalog's path, and the
 // earlier model left where it was. Invalid and unwritable locations are refused
-// on screen. Finally the app is relaunched on the same data directory to prove
+// on screen. Then a file is imported with the import path's own Browse (the
+// native dialog answered by the test), by typing, and refused when it is not
+// GGUF; a gateway the shell cannot prove is local gets no picker. Finally the app is relaunched on the same data directory to prove
 // the setting persists. Screenshots: storage-<theme>[-min].png and
 // storage-error-*.png (with -section crops), storage-after-restart.png.
 //
@@ -36,7 +38,7 @@
 // app's own environment (HERMES_GATEWAY_HOME, HERMES_PORT, HERMES_BIN,
 // HERMES_WEB_ROOT, SSL_CERT_FILE) passed through.
 
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { createWriteStream } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -601,6 +603,9 @@ async function scenario({ app, page, host, untrusted, at, hostPort, untrustedPor
   // --- 8. a custom model storage location ----------------------------------
   await storageScenario({ app, page, host, at, hostPort, fixture, digest, size, theme, T, shoot, row, pill, startFromPanel, newJob, downloading, rowShowsJob, settledAs, dismiss });
 
+  // --- 9. importing a file already on this machine ---------------------------
+  await importScenario({ app, page, fixture, theme, T, row, pill, newJob, settledAs, dismiss });
+
   check((await page.locator("tr.pending-row").count()) === 0, T("every outcome is settled and put away"));
   await shoot("final");
 }
@@ -821,6 +826,180 @@ async function persistence(env, dir) {
     await app.close().catch(() => {});
     log.end();
   }
+}
+
+/**
+ * Replace the native open dialog in the main process with one that answers
+ * `answer` (or throws when `answer` is "throw"), and records the options each
+ * call was given. The dialog itself is the one thing substituted: the IPC,
+ * the preload bridge, the panel and the Gateway's import are all real.
+ */
+async function answerDialog(app, answer) {
+  await app.evaluate(({ dialog }, answer) => {
+    globalThis.__lwDialogCalls = globalThis.__lwDialogCalls ?? [];
+    dialog.showOpenDialog = async (...args) => {
+      globalThis.__lwDialogCalls.push(args.length > 1 ? args[1] : args[0]);
+      if (answer === "throw") throw new Error("the picker could not open");
+      return answer;
+    };
+  }, answer);
+}
+const dialogCalls = (app) => app.evaluate(() => (globalThis.__lwDialogCalls ?? []).splice(0));
+
+/**
+ * The import path's Browse, in the real desktop app: the picker is offered for
+ * the Gateway it started, filters for .gguf, fills the field with the chosen
+ * absolute path, and leaves the field alone when cancelled or when it fails.
+ * A typed path still works, the Gateway still refuses a file that is not GGUF,
+ * and an import registers the file where it lies (nothing is copied into the
+ * storage location). A gateway the shell cannot prove is on this machine gets
+ * no picker and a note that the path is the gateway's.
+ */
+async function importScenario({ app, page, fixture, theme, T, row, pill, newJob, settledAs, dismiss }) {
+  const form = page.locator("section.add-model");
+  const pathField = page.locator("#model-path");
+  const browse = form.getByRole("button", { name: "Browse for a .gguf file on this machine" });
+  const shot = async (name) => {
+    await form.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: join(OUT_DIR, `${name}.png`) });
+    await form.screenshot({ path: join(OUT_DIR, `${name}-card.png`) });
+  };
+
+  // Two GGUF files outside every model directory, each with its own digest
+  // (the same bytes twice would be the model already installed), and a file
+  // that is not GGUF at all.
+  const dir = await mkdtemp(join(STORAGE_ROOT, `lw-import-${theme}-`));
+  const picked = join(dir, `picked-${theme}.gguf`);
+  const typed = join(dir, `typed-${theme}.gguf`);
+  const notGguf = join(dir, `notes-${theme}.gguf`);
+  await writeFile(picked, Buffer.concat([fixture, randomBytes(64)]));
+  await writeFile(typed, Buffer.concat([fixture, randomBytes(64)]));
+  await writeFile(notGguf, "this is not a model\n");
+  const storageBefore = (await storage())?.effective;
+
+  await addForm(page, true);
+  check((await form.getByText("Pinned models", { exact: false }).count()) === 0, T("the pinned list is not in Add a model"));
+  for (const name of ["SmolLM2 135M Instruct", "LFM2 1.2B", "Qwen3 1.7B", "Gemma 3 1B Instruct"]) {
+    check((await form.getByText(name, { exact: false }).count()) === 0, T(`${name} is not offered in Add a model`));
+  }
+  const pinnedApi = await api("/api/v1/catalog");
+  check(pinnedApi.status === 200 && Array.isArray(pinnedApi.json?.data ?? pinnedApi.json), T(`the pinned catalog is still served by the API (${pinnedApi.status})`));
+  check(await waitFor(T("Browse is offered beside the import path"), async () => (await browse.count()) === 1 || "no Browse"), T("Browse is offered beside the import path for a Gateway on this machine"));
+  const placement = await page.evaluate(() => {
+    const field = document.querySelector("#model-path").getBoundingClientRect();
+    const button = [...document.querySelectorAll("section.add-model button")].find((b) => b.getAttribute("aria-label")?.startsWith("Browse for a .gguf"))?.getBoundingClientRect();
+    const importButton = [...document.querySelectorAll("section.add-model button")].find((b) => b.textContent.trim() === "Import")?.getBoundingClientRect();
+    return { right: button && button.left >= field.right - 1 && Math.abs(button.top + button.height / 2 - (field.top + field.height / 2)) < 4, below: importButton && importButton.top >= field.bottom - 1 };
+  });
+  check(placement.right === true, T(`Browse sits to the right of the import field (${JSON.stringify(placement)})`));
+  check(placement.below === true, T("Import stays below the field"));
+
+  // Cancel: the field keeps what was typed.
+  await pathField.fill("/keep/this/model.gguf");
+  await answerDialog(app, { canceled: true, filePaths: [] });
+  await browse.click();
+  await sleep(300);
+  check((await pathField.inputValue()) === "/keep/this/model.gguf", T("cancelling the picker leaves the field unchanged"));
+  const [cancelCall] = await dialogCalls(app);
+  check(JSON.stringify(cancelCall?.filters) === JSON.stringify([{ name: "GGUF models", extensions: ["gguf"] }]), T(`the picker filters for .gguf (${JSON.stringify(cancelCall?.filters)})`));
+  check(cancelCall?.properties?.includes("openFile") && !cancelCall?.properties?.includes("openDirectory"), T(`the picker chooses one file (${JSON.stringify(cancelCall?.properties)})`));
+  check(cancelCall?.defaultPath === "/keep/this/model.gguf", T(`the picker starts from the typed path (${cancelCall?.defaultPath})`));
+
+  // A failing picker: nothing changes and nothing breaks.
+  await answerDialog(app, "throw");
+  await browse.click();
+  await sleep(300);
+  check((await pathField.inputValue()) === "/keep/this/model.gguf", T("a picker that fails leaves the field unchanged"));
+  check((await form.locator(".notice--danger").count()) === 0, T("a picker that fails shows no error of its own"));
+  await dialogCalls(app);
+
+  // Select: the absolute path fills the field, then a real import.
+  await answerDialog(app, { canceled: false, filePaths: [picked] });
+  await browse.click();
+  await waitFor(T("the picked file fills the field"), async () => (await pathField.inputValue()) === picked || (await pathField.inputValue()));
+  await dialogCalls(app);
+  await shot(`import-picked-${theme}`);
+
+  // The smallest window: nothing in the card is clipped or scrolls sideways.
+  await resizeMain(app, 960, 640);
+  await waitFor(T("the window shrinks to its minimum"), async () => (await page.evaluate(() => window.innerWidth)) <= 960 || "still wide");
+  const fit = await form.evaluate((el) => {
+    const box = el.getBoundingClientRect();
+    const controls = [...el.querySelectorAll("input, button")].map((c) => c.getBoundingClientRect());
+    return {
+      clipped: controls.some((r) => r.width === 0 || r.right > box.right + 1 || r.left < box.left - 1),
+      overflow: el.scrollWidth > el.clientWidth + 1,
+      path: Math.round(el.querySelector("#model-path").getBoundingClientRect().width),
+      link: Math.round(el.querySelector("#model-url").getBoundingClientRect().width),
+    };
+  });
+  check(!fit.clipped && !fit.overflow, T(`at 960×640 no Add a model control is clipped (${JSON.stringify(fit)})`));
+  check(fit.path >= 180 && fit.link >= 180, T(`at 960×640 the link and import fields keep a usable width (${fit.path}px, ${fit.link}px)`));
+  await shot(`import-picked-${theme}-min`);
+  await resizeMain(app, 1440, 900);
+
+  await page.locator("#model-alias").fill(`e2e-import-${theme}`);
+  await form.getByRole("button", { name: "Import", exact: true }).click();
+  await page.locator("#model-url").waitFor({ state: "detached", timeout: TIMEOUT });
+  const pickedId = await newJob(`picked-${theme}.gguf`);
+  check(await waitFor(T("the picked import finishes"), settledAs(pickedId, "succeeded")), T("the picked file is imported"));
+  const pickedModel = await waitFor(T("the catalog lists the picked file"), async () => (await models()).some((m) => m.alias === `e2e-import-${theme}`) || "not listed")
+    ? (await models()).find((m) => m.alias === `e2e-import-${theme}`)
+    : null;
+  const pickedReal = await realpath(picked);
+  check(pickedModel?.path === pickedReal, T(`it is registered where it lies (${pickedModel?.path})`));
+  check(pickedModel?.sha256 === (await sha256Of(picked)), T("it is hashed in place"));
+  check(await exists(picked), T("the original file is still there"));
+  check(!(await walk(storageBefore ?? HOME).catch(() => [])).some((p) => p.endsWith(`picked-${theme}.gguf`)), T("nothing is copied into the storage location"));
+  if (pickedId !== null && (await row(pickedId).count())) await dismiss(pickedId).catch(() => {});
+
+  // Typed by hand: the same import, no picker involved.
+  await addForm(page, true);
+  await pathField.fill(typed);
+  await form.getByRole("button", { name: "Import", exact: true }).click();
+  await page.locator("#model-url").waitFor({ state: "detached", timeout: TIMEOUT });
+  const typedId = await newJob(`typed-${theme}.gguf`);
+  check(await waitFor(T("the typed import finishes"), settledAs(typedId, "succeeded")), T("a typed path is imported"));
+  const typedReal = await realpath(typed);
+  check((await models()).some((m) => m.path === typedReal), T("the typed file is registered where it lies"));
+  check((await dialogCalls(app)).length === 0, T("a typed import never opens the picker"));
+  if (typedId !== null && (await row(typedId).count())) await dismiss(typedId).catch(() => {});
+
+  // A file named .gguf that is not GGUF: still refused by the Gateway.
+  const countBefore = (await models()).length;
+  await addForm(page, true);
+  await pathField.fill(notGguf);
+  await form.getByRole("button", { name: "Import", exact: true }).click();
+  await page.locator("#model-url").waitFor({ state: "detached", timeout: TIMEOUT });
+  const badId = await newJob(`notes-${theme}.gguf`);
+  check(await waitFor(T("a non-GGUF import fails"), settledAs(badId, "failed")), T("the Gateway refuses a file that is not GGUF, whatever its name"));
+  check((await models()).length === countBefore, T("and nothing is added to the catalog"));
+  await waitFor(T("the failed import row says Failed"), async () => (await pill(badId, "Failed").count()) === 1);
+  await page.screenshot({ path: join(OUT_DIR, `import-refused-${theme}.png`) });
+  await dismiss(badId);
+
+  // A gateway the shell cannot prove is on this machine (a tunnel, say): its
+  // instance marker does not match, so there is no picker, typing still
+  // works, and the note says whose path it is.
+  await page.route("**/api/v1/gateway/storage", async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    const response = await route.fetch();
+    const body = await response.json();
+    if (body.instance) body.instance = { ...body.instance, id: "0".repeat(32) };
+    await route.fulfill({ response, json: body });
+  });
+  await addForm(page, true);
+  await sleep(500);
+  check((await browse.count()) === 0, T("no import Browse for a gateway not proved to be on this machine"));
+  check((await page.locator("section.storage-location").getByRole("button", { name: "Browse" }).count()) === 0, T("nor a storage Browse"));
+  const note = await page.locator("#model-path-help").innerText();
+  check(/gateway's machine \(127\.0\.0\.1:\d+\), not this computer/.test(note), T(`the import note says the path is on the gateway's machine (${note})`));
+  await pathField.fill("/srv/models/remote.gguf");
+  check(await form.getByRole("button", { name: "Import", exact: true }).isEnabled(), T("a path can still be typed and imported"));
+  await shot(`import-remote-${theme}`);
+  await page.unroute("**/api/v1/gateway/storage");
+  await addForm(page, false);
+  // The imported files stay: the catalog now records them where they lie.
 }
 
 /** Resize the Gateway's own window (the main window). */

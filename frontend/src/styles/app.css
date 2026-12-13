@@ -947,6 +947,65 @@ textarea {
   color: var(--text-faint);
 }
 
+/* --- Models: Add a model — a direct link and an import, side by side ----- */
+/* Two columns while each has room for a usable field, one column below
+   that (the 960x640 minimum window), so nothing is clipped or scrolls
+   sideways. */
+.add-model__sources {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  gap: var(--space-4, 16px) 24px;
+  align-items: start;
+}
+
+.add-model__source {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+/* Opaque, like the storage field, so the card's glass never shows through
+   text being typed. */
+.add-model__input {
+  background: var(--surface-solid);
+}
+
+/* The import path and its Browse: the field takes the room, the button keeps
+   its label and wraps below on a narrow window instead of being clipped. */
+.add-model__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.add-model__path {
+  flex: 1 1 220px;
+  min-width: 180px;
+  width: auto;
+}
+
+.add-model__row .btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.add-model .card__note {
+  color: var(--text-soft);
+  overflow-wrap: anywhere;
+}
+
+.add-model__alias {
+  margin-top: var(--space-4, 16px);
+  max-width: 420px;
+}
+
+.add-model__alias .card__note {
+  margin-top: 6px;
+}
+
 /* --- Models: the model storage location, under Add a model -------------- */
 .storage-location {
   margin-top: var(--space-5, 20px);

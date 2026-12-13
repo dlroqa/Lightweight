@@ -47,3 +47,36 @@ export function storageSummary(
       : "";
   return `${where}${free} The folder must already exist and be writable by the gateway; a download already running keeps its original destination.`;
 }
+
+/**
+ * Whether to offer Browse beside the import path.
+ *
+ * Unlike the storage location, importing is not limited to an operator on the
+ * gateway's machine, so permission plays no part. The same-machine proof still
+ * does: the gateway opens the path itself, so a file picked on this computer
+ * is only meaningful when this computer is the gateway's.
+ */
+export function fileBrowseOffered(input: {
+  shellPresent: boolean;
+  canPickFile: boolean;
+  sameMachine: boolean;
+}): boolean {
+  return input.shellPresent && input.canPickFile && input.sameMachine;
+}
+
+/**
+ * The line under the import path when Browse is not offered: where the path
+ * is looked up. `null` when Browse is offered, which says so by itself.
+ */
+export function importPathNote(input: {
+  browseOffered: boolean;
+  shellPresent: boolean;
+  hostname: string;
+  host: string;
+}): string | null {
+  if (input.browseOffered) return null;
+  if (!input.shellPresent && isLoopbackHost(input.hostname)) {
+    return "Enter the full path of a .gguf file on this machine.";
+  }
+  return `This path is on the gateway's machine (${input.host}), not this computer. Enter it as the server sees it.`;
+}

@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Download, HardDriveDownload, MoreVertical, RefreshCw } from "lucide-react";
+import { Download, FolderOpen, HardDriveDownload, MoreVertical, RefreshCw } from "lucide-react";
 
 import { api, ApiError, followJob } from "../api/client";
 import { bytes, contextLength, parameters } from "../api/format";
-import type { CatalogRow, Estimate, ModelDetail, PinnedModel } from "../api/types";
+import type { CatalogRow, Estimate, ModelDetail } from "../api/types";
 import { wasRead } from "../api/types";
 import { Card } from "../components/Card";
 import { Empty, ErrorState, Loading, Pill, Row } from "../components/Bits";
@@ -11,8 +11,9 @@ import { TopBar } from "../components/Shell";
 import { usePoll } from "../hooks/usePoll";
 import { DownloadRow } from "./downloads/DownloadRow";
 import { StorageLocation } from "./downloads/StorageLocation";
+import { desktopShell, useSameMachine } from "./downloads/desktopShell";
+import { fileBrowseOffered, importPathNote } from "./downloads/storageModel";
 import {
-  activePinned,
   awaitingCatalog,
   isInstallJob,
   isRunning,
@@ -58,7 +59,6 @@ export function Models() {
     cancelling,
     now: Date.now(),
   });
-  const downloadingPinned = activePinned(jobList);
   const anyRunning = jobList.some((job) => isInstallJob(job) && isRunning(job));
   const catching = awaitingCatalog(jobList, installed);
   useEffect(() => setWatching(anyRunning || catching), [anyRunning, catching]);
@@ -234,7 +234,6 @@ export function Models() {
         )}
         {adding && (
           <AddModel
-            downloading={downloadingPinned}
             onDone={() => {
               setAdding(false);
               models.refresh();
@@ -251,7 +250,7 @@ export function Models() {
           ) : (models.data?.length ?? 0) === 0 && pending.length === 0 ? (
             <Empty
               title="No models installed"
-              hint="Add one from the pinned list, paste a direct .gguf link, or import a file already on this machine."
+              hint="Paste a direct .gguf link, or import a file already on this machine."
             />
           ) : (
             <div className="scroll-x table-fit">
@@ -965,16 +964,14 @@ function AliasEditor({
   );
 }
 
-/** Adding a model: the pinned list, a direct link, or a file already here. */
-function AddModel({
-  onDone,
-  downloading,
-}: {
-  onDone: () => void;
-  /** Pinned ids already downloading, so none is offered twice. */
-  downloading: ReadonlySet<string>;
-}) {
-  const pinned = usePoll<PinnedModel[]>(api.catalog, 0);
+/**
+ * Adding a model: a direct link, or a file already on the gateway's machine.
+ *
+ * The pinned catalog is not offered here any more; it is still served by the
+ * gateway and downloadable through the API and the CLI, and a pinned download
+ * already in the models table keeps its progress and Retry.
+ */
+function AddModel({ onDone }: { onDone: () => void }) {
   const [url, setUrl] = useState("");
   const [sha256, setSha256] = useState("");
   const [path, setPath] = useState("");
@@ -985,6 +982,45 @@ function AddModel({
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
   const [started, setStarted] = useState<string | null>(null);
+
+  // The native file picker browses this computer, so it is offered only when
+  // the shell has proved this computer is the gateway's (the same per-start
+  // marker the storage location uses). Anywhere else the path is typed.
+  const [instance, setInstance] = useState<{ id: string; marker: string } | null>(null);
+  useEffect(() => {
+    let live = true;
+    api
+      .storage()
+      .then((storage) => live && setInstance(storage.instance ?? null))
+      .catch(() => live && setInstance(null));
+    return () => {
+      live = false;
+    };
+  }, []);
+  const sameMachine = useSameMachine(instance);
+  const bridge = desktopShell();
+  const offerFileBrowse = fileBrowseOffered({
+    shellPresent: bridge?.present === true,
+    canPickFile: typeof bridge?.pickModelFile === "function",
+    sameMachine,
+  });
+  const pathNote = importPathNote({
+    browseOffered: offerFileBrowse,
+    shellPresent: bridge?.present === true,
+    hostname: window.location.hostname,
+    host: window.location.host,
+  });
+
+  async function browseForFile() {
+    const pick = desktopShell()?.pickModelFile;
+    if (!pick) return;
+    // Cancelling, or a picker that fails, leaves the field as it was.
+    const chosen = await pick(path.trim() || undefined).catch(() => null);
+    if (typeof chosen === "string" && chosen !== "") {
+      setPath(chosen);
+      setFailure(null);
+    }
+  }
 
   async function start(work: () => Promise<{ job: number }>, what: string) {
     setBusy(true);
@@ -1002,159 +1038,137 @@ function AddModel({
   }
 
   return (
-    <Card title="Add a model">
-      {failure && <div className="notice notice--danger">{failure}</div>}
-      {started && <div className="notice notice--info">{started}</div>}
-
-      <div className="field" style={{ marginBottom: 18, maxWidth: 420 }}>
-        <label className="field__label" htmlFor="model-alias">
-          Alias (optional)
-        </label>
-        <input
-          id="model-alias"
-          className="input"
-          placeholder="e.g. Coder"
-          maxLength={64}
-          value={alias}
-          onChange={(event) => setAlias(event.target.value)}
-          aria-describedby="model-alias-help"
-        />
-        <div id="model-alias-help" className="card__note" style={{ marginTop: 6 }}>
-          The short model name exposed to Lightagent and API clients. Applies to
-          whichever model you add next; you can set or change it later.
+    <Card className="add-model">
+      {failure && (
+        <div className="notice notice--danger" role="alert">
+          {failure}
         </div>
-      </div>
-
-      <div style={{ marginBottom: 18 }}>
-        <div className="card__note" style={{ marginBottom: 8 }}>
-          Pinned models — each one is downloaded and checked against a recorded
-          digest.
+      )}
+      {started && (
+        <div className="notice notice--info" role="status">
+          {started}
         </div>
-        <div className="scroll-x">
-          <table className="table">
-            <tbody>
-              {pinned.data?.map((model) => (
-                <tr key={model.id}>
-                  <td>
-                    <div style={{ fontWeight: 600 }}>{model.name}</div>
-                    <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                      {model.summary}
-                    </div>
-                  </td>
-                  <td className="tnum">{model.parameters}</td>
-                  <td>{model.quantization}</td>
-                  <td className="tnum">{bytes(model.size)}</td>
-                  <td style={{ textAlign: "right" }}>
-                    {model.installed ? (
-                      <Pill tone="ok">Installed</Pill>
-                    ) : downloading.has(model.id) ? (
-                      <Pill tone="accent" dot>
-                        Downloading
-                      </Pill>
-                    ) : (
-                      <button
-                        type="button"
-                        className="btn"
-                        disabled={busy}
-                        onClick={() =>
-                          void start(
-                            () =>
-                              api.downloadModel({ id: model.id, alias: chosenAlias }),
-                            "Download",
-                          )
-                        }
-                      >
-                        <Download size={15} />
-                        Download
-                      </button>
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
+      )}
 
-      <div
-        className="grid"
-        style={{ gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))" }}
-      >
-        <div>
+      <div className="add-model__sources">
+        <div className="add-model__source">
           <div className="field">
             <label className="field__label" htmlFor="model-url">
               Direct .gguf link
             </label>
             <input
               id="model-url"
-              className="input"
+              className="input add-model__input"
               placeholder="https://…/model.gguf"
+              spellCheck={false}
+              autoComplete="off"
               value={url}
               onChange={(event) => setUrl(event.target.value)}
             />
           </div>
-          <div className="field" style={{ marginTop: 10 }}>
+          <div className="field">
             <label className="field__label" htmlFor="model-sha">
               Expected sha256 (optional)
             </label>
             <input
               id="model-sha"
-              className="input"
+              className="input add-model__input"
               placeholder="Leave empty if the host publishes one"
+              spellCheck={false}
+              autoComplete="off"
               value={sha256}
               onChange={(event) => setSha256(event.target.value)}
             />
           </div>
-          <button
-            type="button"
-            className="btn btn--primary"
-            style={{ marginTop: 10 }}
-            disabled={busy || url.trim() === ""}
-            onClick={() =>
-              void start(
-                () =>
-                  api.downloadModel({
-                    url,
-                    ...(sha256.trim() ? { sha256: sha256.trim() } : {}),
-                    alias: chosenAlias,
-                  }),
-                "Download",
-              )
-            }
-          >
-            Download from link
-          </button>
+          <div>
+            <button
+              type="button"
+              className="btn btn--primary"
+              disabled={busy || url.trim() === ""}
+              onClick={() =>
+                void start(
+                  () =>
+                    api.downloadModel({
+                      url,
+                      ...(sha256.trim() ? { sha256: sha256.trim() } : {}),
+                      alias: chosenAlias,
+                    }),
+                  "Download",
+                )
+              }
+            >
+              Download from link
+            </button>
+          </div>
         </div>
 
-        <div>
+        <div className="add-model__source">
           <div className="field">
             <label className="field__label" htmlFor="model-path">
               Import a file already on this machine
             </label>
-            <input
-              id="model-path"
-              className="input"
-              placeholder="/path/to/model.gguf"
-              value={path}
-              onChange={(event) => setPath(event.target.value)}
-            />
+            <div className="add-model__row">
+              <input
+                id="model-path"
+                className="input add-model__input add-model__path"
+                placeholder="/path/to/model.gguf"
+                spellCheck={false}
+                autoComplete="off"
+                value={path}
+                aria-describedby="model-path-help"
+                onChange={(event) => setPath(event.target.value)}
+              />
+              {offerFileBrowse && (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={busy}
+                  aria-label="Browse for a .gguf file on this machine"
+                  onClick={() => void browseForFile()}
+                >
+                  <FolderOpen size={15} />
+                  Browse
+                </button>
+              )}
+            </div>
           </div>
-          <button
-            type="button"
-            className="btn"
-            style={{ marginTop: 10 }}
-            disabled={busy || path.trim() === ""}
-            onClick={() =>
-              void start(() => api.importModel(path, chosenAlias), "Import")
-            }
-          >
-            <HardDriveDownload size={15} />
-            Import
-          </button>
-          <div className="card__note" style={{ marginTop: 8 }}>
+          <div>
+            <button
+              type="button"
+              className="btn"
+              disabled={busy || path.trim() === ""}
+              onClick={() =>
+                void start(() => api.importModel(path, chosenAlias), "Import")
+              }
+            >
+              <HardDriveDownload size={15} />
+              Import
+            </button>
+          </div>
+          <div id="model-path-help" className="card__note">
             The file is registered where it lies and hashed in place; it is not
             copied.
+            {pathNote && <> {pathNote}</>}
           </div>
+        </div>
+      </div>
+
+      <div className="field add-model__alias">
+        <label className="field__label" htmlFor="model-alias">
+          Alias (optional)
+        </label>
+        <input
+          id="model-alias"
+          className="input add-model__input"
+          placeholder="e.g. Coder"
+          maxLength={64}
+          value={alias}
+          onChange={(event) => setAlias(event.target.value)}
+          aria-describedby="model-alias-help"
+        />
+        <div id="model-alias-help" className="card__note">
+          The short model name exposed to Lightagent and API clients. Applies to
+          whichever model you add next; you can set or change it later.
         </div>
       </div>
 

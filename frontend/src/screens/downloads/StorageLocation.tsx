@@ -4,17 +4,8 @@ import { FolderOpen } from "lucide-react";
 import { api, ApiError } from "../../api/client";
 import { bytes } from "../../api/format";
 import type { StorageLocation as Storage } from "../../api/types";
+import { desktopShell as shell, useSameMachine } from "./desktopShell";
 import { browseOffered, isLoopbackHost, storageSummary } from "./storageModel";
-
-/** The desktop shell's optional storage helpers. Absent in a plain browser. */
-interface StorageShell {
-  present?: boolean;
-  pickDirectory?: (defaultPath?: string) => Promise<string | null>;
-  sameMachine?: (instance: { id: string; marker: string }) => Promise<boolean>;
-}
-function shell(): StorageShell | undefined {
-  return (window as unknown as { hermesShell?: StorageShell }).hermesShell;
-}
 
 /**
  * Where future downloads are saved.
@@ -33,7 +24,6 @@ export function StorageLocation() {
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
   const [saved, setSaved] = useState<string | null>(null);
-  const [sameMachine, setSameMachine] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -62,24 +52,7 @@ export function StorageLocation() {
 
   // Browse is offered only when the shell can prove it shares the gateway's
   // filesystem; a tunnelled gateway on another machine fails the proof.
-  const instanceId = data?.instance?.id;
-  useEffect(() => {
-    const bridge = shell();
-    const instance = data?.instance;
-    if (!bridge?.sameMachine || !instance) {
-      setSameMachine(false);
-      return;
-    }
-    let live = true;
-    bridge
-      .sameMachine(instance)
-      .then((answer) => live && setSameMachine(answer === true))
-      .catch(() => live && setSameMachine(false));
-    return () => {
-      live = false;
-    };
-    // The proof depends only on which gateway instance answered.
-  }, [instanceId]);
+  const sameMachine = useSameMachine(data?.instance);
 
   async function save(path: string | null) {
     setBusy(true);
