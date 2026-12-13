@@ -380,7 +380,9 @@ async function scenario({ app, page, host, at, theme, fixtures }) {
   await page.locator("#alias-edit").fill("Spark");
   await details.getByRole("button", { name: "Save" }).click();
   await waitFor(T("the alias is put back"), async () => (await byAlias("Spark"))?.id === spark.id || "not yet");
-  await page.getByRole("button", { name: "Refresh the model list" }).click();
+  // As desktop-real-downloads does after its rename: reload rather than leave
+  // the detail open, which scrolls the table under the sticky top bar.
+  await page.reload({ waitUntil: "domcontentloaded" });
   await trigger("Spark").waitFor({ timeout: TIMEOUT });
 
   // --- 3. Delete model, cancelled ---------------------------------------------
@@ -467,7 +469,8 @@ async function scenario({ app, page, host, at, theme, fixtures }) {
   await dialog.waitFor({ state: "detached", timeout: TIMEOUT });
   await waitFor(T("Open model settings shows that model's details"), async () => (await page.locator("#alias-edit").inputValue().catch(() => "")) === `Keeper-${theme}` || "not shown");
   await page.unroute(`${GATEWAY}/api/v1/models`);
-  await page.getByRole("button", { name: "Refresh the model list" }).click();
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await trigger("Stuck").waitFor({ timeout: TIMEOUT });
   check((await byAlias(`Keeper-${theme}`))?.state === "available", T("nothing was unloaded or removed from the dialog"));
 
   // --- 7. a removal that fails ----------------------------------------------------
