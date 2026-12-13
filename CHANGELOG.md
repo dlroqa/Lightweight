@@ -4,6 +4,31 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-12
+
+This release fixes a **high-severity authorization bypass in `--behind-proxy`**
+(GHSA-j8j5-g33q-585g), and ships the other security fixes merged since 0.8.1
+together with download progress and cancel in the Models table. It is a minor
+release because it adds features; nothing is removed or renamed.
+
+**Who should update first.** Anyone running `hermes serve --behind-proxy`
+(or `HERMES_BEHIND_PROXY=1`, or `hermes fleet`) behind a Cloudflare Tunnel or
+another proxy: on 0.8.1 and earlier, an anonymous caller reaching the tunnel
+could use the panel's `/api/v1` control API without a key. The desktop app's
+own gateway does not run with `--behind-proxy` and was not exposed this way,
+but it does ship the Electron, zip and react-router fixes below.
+
+**Supported proxy configuration.** `cloudflared` on the same machine with an
+HTTP ingress (`service: http://localhost:<port>`) for a public hostname, and
+the gateway on loopback with `--behind-proxy`. A proxy or tunnel that adds no
+identifying header (a `tcp://` ingress, WARP / private-network routing, a raw
+port forward, an SSH `-R` forward, `socat`) cannot be told apart from a process
+on this machine and is **not supported**: it gets this machine's access. See
+the README's Cloudflare Tunnel section.
+
+**Not in this release.** A configurable model storage location (PR #86) is
+reviewed separately and will come in a later release.
+
 ### Added
 
 - **Download progress in the Models table.** A model being downloaded or
@@ -41,6 +66,37 @@ All notable changes to this project are documented in this file.
 
 ### Security
 
+- **`--behind-proxy` left the panel's control API open to anyone reaching the
+  tunnel.** The gateway serves its `/api/v1` control surface without a key to a
+  caller on this machine, and it decided that from the socket alone. Behind a
+  Cloudflare Tunnel the connector runs on this machine, so every relayed
+  request arrived from `127.0.0.1` and was admitted without the key that
+  `--behind-proxy` requires. An anonymous internet caller could read the
+  system report, logs, request list, saved conversations, settings and the
+  (redacted) key list; run inference through `/api/v1/chat/completions` with
+  no key and no per-key rate limit; download, import, load, unload, rename and
+  remove models; start benchmarks and cancel jobs; and change settings or
+  delete conversations. The machine-only controls (minting or revoking keys,
+  changing key limits and the bind configuration) checked the forwarded
+  address, so through Cloudflare's own edge they stayed out of reach; but a
+  relayed request whose `CF-Connecting-IP` was missing, sent twice, loopback or
+  not an address fell back to the loopback socket, and with any valid ordinary
+  key it could use them. A gateway listening on `[::]` saw the connector as
+  `::ffff:127.0.0.1`, did not recognise it as the proxy, and so treated every
+  relayed request as this machine for those controls. The OpenAI surface under
+  `/v1` was not affected. With `--behind-proxy`, the panel's key exemption and
+  the machine-only check now make one shared decision: a loopback request that
+  carries `CF-Connecting-IP` (any value, any number of times) or another header
+  a proxy adds (`X-Forwarded-For`, `Forwarded`, `Via`, `X-Real-IP` and the like)
+  is relayed, needs the key, and is never this machine; a forwarded address
+  that is loopback, unspecified or unparseable is not believed. A local process
+  talking to the gateway directly sends none of those and keeps key-free panel
+  access. A gateway that sees proxy headers on loopback without
+  `--behind-proxy` now logs a warning once. Affected: 0.2.3, 0.2.4 and 0.4.0 through 0.8.1,
+  when run with `--behind-proxy` (or `HERMES_BEHIND_PROXY`, or under
+  `hermes fleet`). See the README's Cloudflare Tunnel section for the one
+  supported proxy configuration, the configurations that are not supported, and
+  a mitigation on those versions.
 - **A model link's secrets could appear in a failed download's message.** When
   a link download failed, its reason carried the whole link, because the HTTP
   library appends the URL to its errors. That included a token in the query
@@ -1013,7 +1069,8 @@ on the old `8737`.
   `hermes bench --fit` safely refuses every honest fit, so the shipped estimates
   remain conservative by 1.37×–2.85×.
 
-[Unreleased]: https://github.com/dlroqa/Lightweight/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/dlroqa/Lightweight/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/dlroqa/Lightweight/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/dlroqa/Lightweight/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/dlroqa/Lightweight/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/dlroqa/Lightweight/compare/v0.6.0...v0.7.0

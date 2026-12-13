@@ -572,6 +572,74 @@ cloudflared tunnel route dns lightweight api.example.com
 cloudflared tunnel run lightweight           # or: sudo cloudflared service install
 ```
 
+**The supported configuration is exactly this one:** `cloudflared` on the same
+machine, an ingress rule whose `service` is `http://localhost:<port>` (or
+`http://127.0.0.1:<port>`) for a public hostname, and the gateway on loopback
+with `--behind-proxy`. Cloudflare's edge sets exactly one `CF-Connecting-IP`,
+the real client address, on every request it relays, and refuses outright
+(HTTP 403, error 1000) a request in which the client sent its own; that header
+is how the gateway tells a relayed request from a process on this machine.
+`X-Forwarded-For` is not a substitute: the edge appends to a client's value
+rather than replacing it, and passes `Forwarded` through untouched.
+
+With `--behind-proxy`, a loopback request is treated as relayed, so it always
+needs the key, even on the panel's `/api/v1` surface, and it never reaches the
+machine-only controls (minting, revoking or re-limiting keys, changing the bind
+list), whatever key it presents, when it carries any of:
+
+- `CF-Connecting-IP`, whatever its value. A value that is not a usable client
+  address (loopback, `0.0.0.0`/`::`, not an IP at all, or sent more than once)
+  is not believed: the request counts as remote with an unknown address.
+- any other header a proxy adds: `X-Forwarded-For`, `X-Forwarded-Host`,
+  `X-Forwarded-Proto`, `X-Real-IP`, `Forwarded`, `Via`, `True-Client-IP`,
+  `CF-Ray` or `CF-Connecting-IPv6`.
+
+A loopback request carrying none of them is a process on this machine (the
+panel opened at `http://localhost:<port>`, a local script) and keeps key-free
+access to `/api/v1` and the machine-only controls. The desktop app starts its
+own gateway without `--behind-proxy`, so none of this changes it.
+
+**Not supported, because they cannot be told apart from a local process:**
+
+- a tunnel ingress whose `service` is `tcp://…`, `ssh://…` or anything else that
+  relays raw bytes, and Cloudflare WARP / private-network routing to this
+  machine: these add no header at all;
+- any other reverse proxy (nginx, Caddy, Traefik, `tailscale serve`, an SSH
+  `-R` forward, `socat`) unless it sets `CF-Connecting-IP` to the client's
+  address on every request and overwrites any copy the client sent. One that
+  adds `X-Forwarded-For` or `Via` but not `CF-Connecting-IP` fails closed (every
+  caller needs the key and none reaches the machine-only controls), but its
+  callers then share one place in the fair queue. One that adds nothing at all
+  hands every caller this machine's access;
+- publishing a gateway through any proxy **without** `--behind-proxy`: every
+  relayed request is then this machine. The gateway logs one warning the first
+  time it sees proxy headers on a loopback request without the flag.
+
+For defence in depth, put the hostname behind a
+[Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/policies/access/)
+policy, or route only `/v1/` through the tunnel (below) if remote callers need
+nothing else.
+
+On 0.8.1 and earlier, `--behind-proxy` did not apply these rules: every
+relayed request reached `/api/v1` without a key, because it arrived from
+loopback, and a relayed request whose `CF-Connecting-IP` was missing,
+duplicated or not a usable address could use the machine-only controls with
+any valid key. Until you can update, publish only the OpenAI surface. Route
+`/v1/` paths to the gateway and give every other path a 404 in the tunnel's
+ingress:
+
+```yaml
+ingress:
+  - hostname: api.example.com
+    path: ^/v1/
+    service: http://localhost:11434
+  - service: http_status:404
+```
+
+Or put the hostname behind a
+[Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/policies/access/)
+policy.
+
 `HERMES_BEHIND_PROXY=1` does the same as the flag, for a service file that would
 rather not carry it on the command line. One edge to know: Cloudflare's edge
 drops a request whose first byte takes longer than ~100 s, so for a cold load or
