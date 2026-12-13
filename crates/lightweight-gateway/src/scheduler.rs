@@ -104,21 +104,128 @@ impl PeerKey {
     /// so this cannot be spoofed from off the machine. With trust off, or from a
     /// non-loopback peer, the header is ignored and the socket address stands —
     /// exactly as before this existed.
+    ///
+    /// Once the header is trusted its *presence* is what says "relayed", so a
+    /// value that is not a usable client address, because it does not parse or
+    /// because it claims loopback or the unspecified address, is never this
+    /// machine. Such a request gets the shared [`Self::UNKNOWN_RELAYED`] key,
+    /// which is not local. Before 0.8.2 a value like that fell back to the
+    /// loopback socket and read as local, which let a valid ordinary key reach
+    /// the machine-only controls through a proxy that passed a client's header on.
     pub fn resolve(
         socket: Option<SocketAddr>,
         cf_connecting_ip: Option<&str>,
         trust: bool,
     ) -> Self {
-        if trust
-            && socket.is_some_and(|address| address.ip().is_loopback())
-            && let Some(ip) = cf_connecting_ip.and_then(|value| value.trim().parse::<IpAddr>().ok())
+        if trusts_forwarding(socket, trust)
+            && let Some(value) = cf_connecting_ip
         {
-            return Self(Some(ip.to_canonical()));
+            return Self(Some(forwarded_client(value)));
         }
+        Self::direct(socket)
+    }
+
+    /// The key for a request, read from its socket and its full header set.
+    ///
+    /// This is what the extractor uses. It adds to [`Self::resolve`] the cases
+    /// a single header value cannot show, all failing closed when the proxy is
+    /// trusted and the socket is loopback:
+    ///
+    /// * `CF-Connecting-IP` sent more than once: there is no telling which copy
+    ///   the proxy wrote and which a client did, so neither is believed.
+    /// * No `CF-Connecting-IP`, but another header a proxy adds
+    ///   ([`RELAY_HEADERS`]): the request was relayed by something that did not
+    ///   say who the client was, so it is not this machine.
+    ///
+    /// A loopback request carrying none of those headers is a process on this
+    /// machine talking to the gateway directly, and stays local. That is the
+    /// one case a proxy that adds no header at all is indistinguishable from,
+    /// which is why `--behind-proxy` supports only a proxy that sets
+    /// `CF-Connecting-IP` on every request.
+    pub fn from_request(
+        socket: Option<SocketAddr>,
+        headers: &axum::http::HeaderMap,
+        trust: bool,
+    ) -> Self {
+        if !trusts_forwarding(socket, trust) {
+            return Self::direct(socket);
+        }
+        let mut values = headers.get_all(FORWARDED_CLIENT_HEADER).iter();
+        match (values.next(), values.next()) {
+            (Some(value), None) => Self(Some(
+                value
+                    .to_str()
+                    .map_or(Self::UNKNOWN_RELAYED, forwarded_client),
+            )),
+            (Some(_), Some(_)) => Self(Some(Self::UNKNOWN_RELAYED)),
+            (None, _) if is_relayed(headers) => Self(Some(Self::UNKNOWN_RELAYED)),
+            (None, _) => Self::direct(socket),
+        }
+    }
+
+    /// The shared key of a relayed request whose client address is unknown.
+    ///
+    /// The unspecified address is never a real peer and is not loopback, so a
+    /// request keyed by it is never [`Self::is_local`]. All such requests share
+    /// one place in the queue, which is fair to everyone else and only slows the
+    /// proxy that failed to say who its clients were.
+    pub const UNKNOWN_RELAYED: IpAddr = IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED);
+
+    fn direct(socket: Option<SocketAddr>) -> Self {
         match socket {
             Some(address) => Self::from_socket(address),
             None => Self::default(),
         }
+    }
+}
+
+/// The header a Cloudflare Tunnel (or any trusted proxy) puts the real client
+/// address in. Lower-case because that is how `http` stores header names.
+pub const FORWARDED_CLIENT_HEADER: &str = "cf-connecting-ip";
+
+/// Headers that a reverse proxy adds to a request it relays and that a process
+/// talking to the gateway directly does not send.
+///
+/// Behind a trusted proxy, a loopback request carrying any of these was relayed
+/// and is never treated as this machine, even when `CF-Connecting-IP` itself is
+/// missing. That turns a proxy which forgets the header but adds the common
+/// `X-Forwarded-For`, `Forwarded` or `Via` (Caddy and Traefik do by default, as
+/// does an nginx configured the usual way) from an open door into a refusal.
+pub const RELAY_HEADERS: &[&str] = &[
+    FORWARDED_CLIENT_HEADER,
+    "cf-ray",
+    "cf-connecting-ipv6",
+    "true-client-ip",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-real-ip",
+    "forwarded",
+    "via",
+];
+
+/// Whether a request carries any header a relaying proxy adds.
+pub fn is_relayed(headers: &axum::http::HeaderMap) -> bool {
+    RELAY_HEADERS.iter().any(|name| headers.contains_key(*name))
+}
+
+/// Whether forwarded headers may be read for a request: only behind a trusted
+/// proxy, and only from a loopback socket, the proxy's own connection.
+///
+/// The address is canonicalised first, so a dual-stack listener that reports
+/// the connector as `::ffff:127.0.0.1` is recognised as loopback. Without that,
+/// such a gateway ignored the header and keyed every relayed request by its
+/// (local) socket.
+fn trusts_forwarding(socket: Option<SocketAddr>, trust: bool) -> bool {
+    trust && socket.is_some_and(|address| address.ip().to_canonical().is_loopback())
+}
+
+/// The client a trusted forwarded value names, or [`PeerKey::UNKNOWN_RELAYED`]
+/// when it names none that could be a remote client.
+fn forwarded_client(value: &str) -> IpAddr {
+    match value.trim().parse::<IpAddr>().map(|ip| ip.to_canonical()) {
+        Ok(ip) if !ip.is_loopback() && !ip.is_unspecified() => ip,
+        _ => PeerKey::UNKNOWN_RELAYED,
     }
 }
 
@@ -148,11 +255,7 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for PeerKey {
             .extensions
             .get::<crate::TrustForwarded>()
             .is_some_and(|forwarded| forwarded.0);
-        let forwarded = parts
-            .headers
-            .get("cf-connecting-ip")
-            .and_then(|value| value.to_str().ok());
-        Ok(Self::resolve(socket, forwarded, trust))
+        Ok(Self::from_request(socket, &parts.headers, trust))
     }
 }
 
@@ -1226,11 +1329,131 @@ mod tests {
         );
     }
 
+    /// Until 0.8.2 this test was `a_garbage_forwarded_header_falls_back_to_the_socket`
+    /// and asserted `is_local()`. That expectation was the machine-only
+    /// authorization bypass: behind a proxy the socket is always loopback, so
+    /// falling back to it made any request with an unusable header "this
+    /// machine", and a valid ordinary key could then mint keys or rewrite the
+    /// bind list. A trusted header that names no usable client is now a relayed
+    /// request of unknown origin, never local.
     #[test]
-    fn a_garbage_forwarded_header_falls_back_to_the_socket() {
+    fn an_unusable_trusted_forwarded_header_is_never_local() {
         use std::net::{Ipv4Addr, SocketAddr};
         let socket = Some(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 9));
-        assert!(PeerKey::resolve(socket, Some("not-an-ip"), true).is_local());
+        for value in [
+            "not-an-ip",
+            "",
+            " ",
+            "127.0.0.1",
+            "127.0.0.2",
+            "::1",
+            "::ffff:127.0.0.1",
+            "0.0.0.0",
+            "::",
+            "203.0.113.7, 127.0.0.1",
+        ] {
+            let peer = PeerKey::resolve(socket, Some(value), true);
+            assert!(!peer.is_local(), "CF-Connecting-IP {value:?} read as local");
+            assert_eq!(peer, PeerKey(Some(PeerKey::UNKNOWN_RELAYED)), "{value:?}");
+        }
+    }
+
+    fn headers(pairs: &[(&'static str, &'static str)]) -> axum::http::HeaderMap {
+        let mut map = axum::http::HeaderMap::new();
+        for (name, value) in pairs {
+            map.append(*name, axum::http::HeaderValue::from_static(*value));
+        }
+        map
+    }
+
+    #[test]
+    fn a_trusted_request_resolves_from_its_whole_header_set() {
+        use std::net::{Ipv4Addr, SocketAddr};
+        let loopback = Some(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 9));
+        let unknown = PeerKey(Some(PeerKey::UNKNOWN_RELAYED));
+
+        // One usable value: that client.
+        assert_eq!(
+            PeerKey::from_request(
+                loopback,
+                &headers(&[("cf-connecting-ip", "192.0.2.10")]),
+                true
+            ),
+            PeerKey(Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))))
+        );
+        // Sent twice, whichever copy is first: neither is believed.
+        for pair in [
+            [
+                ("cf-connecting-ip", "127.0.0.1"),
+                ("cf-connecting-ip", "192.0.2.10"),
+            ],
+            [
+                ("cf-connecting-ip", "192.0.2.10"),
+                ("cf-connecting-ip", "127.0.0.1"),
+            ],
+        ] {
+            let peer = PeerKey::from_request(loopback, &headers(&pair), true);
+            assert_eq!(peer, unknown, "{pair:?}");
+            assert!(!peer.is_local());
+        }
+        // Relayed by a proxy that forgot CF-Connecting-IP but said it relayed.
+        for name in RELAY_HEADERS
+            .iter()
+            .filter(|name| **name != FORWARDED_CLIENT_HEADER)
+        {
+            let mut map = axum::http::HeaderMap::new();
+            map.insert(*name, axum::http::HeaderValue::from_static("x"));
+            let peer = PeerKey::from_request(loopback, &map, true);
+            assert!(!peer.is_local(), "{name} alone must not read as local");
+        }
+        // A non-UTF-8 value is unusable, so unknown.
+        let mut map = axum::http::HeaderMap::new();
+        map.insert(
+            "cf-connecting-ip",
+            axum::http::HeaderValue::from_bytes(b"\xff").expect("opaque bytes are a valid value"),
+        );
+        assert_eq!(PeerKey::from_request(loopback, &map, true), unknown);
+        // No relay header at all: a direct local process, still local.
+        let direct = headers(&[("authorization", "Bearer k"), ("user-agent", "curl/8")]);
+        assert!(PeerKey::from_request(loopback, &direct, true).is_local());
+    }
+
+    #[test]
+    fn forwarded_headers_are_read_only_behind_trust_and_from_loopback() {
+        use std::net::{Ipv4Addr, SocketAddr};
+        let relayed = headers(&[
+            ("cf-connecting-ip", "127.0.0.1"),
+            ("x-forwarded-for", "1.2.3.4"),
+        ]);
+        // Without trust nothing changes: the loopback socket stands.
+        let loopback = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 9);
+        assert!(PeerKey::from_request(Some(loopback), &relayed, false).is_local());
+        // From a LAN peer the socket address stands, whatever is sent.
+        let lan = SocketAddr::new(Ipv4Addr::new(10, 0, 0, 1).into(), 9);
+        assert_eq!(
+            PeerKey::from_request(Some(lan), &relayed, true),
+            PeerKey::from_socket(lan)
+        );
+    }
+
+    #[test]
+    fn a_dual_stack_loopback_connector_is_trusted() {
+        use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+        // A gateway listening on `[::]` sees an IPv4 connector as a mapped
+        // address. It is the proxy on this machine all the same, and must not
+        // be keyed as local while carrying a remote client's address.
+        let mapped = SocketAddr::new(Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(), 9);
+        let peer = PeerKey::resolve(Some(mapped), Some("192.0.2.10"), true);
+        assert!(!peer.is_local());
+        assert_eq!(
+            peer,
+            PeerKey(Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))))
+        );
+        let peer = PeerKey::from_request(Some(mapped), &headers(&[("via", "1.1 proxy")]), true);
+        assert!(!peer.is_local());
+        // Direct local over IPv6 loopback stays local.
+        let v6 = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 9);
+        assert!(PeerKey::from_request(Some(v6), &axum::http::HeaderMap::new(), true).is_local());
     }
 
     use futures_util::FutureExt;
