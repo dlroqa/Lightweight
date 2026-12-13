@@ -29,8 +29,8 @@ use serde::Serialize;
 ///
 /// Returns the value to persist: `None` for the default, `Some(dir)` for a
 /// chosen directory that exists, is writable by this process, has a private
-/// staging directory ready, is not one of Lightweight's own directories, and
-/// has room for at least the smallest pinned model.
+/// staging directory ready, and is not one of Lightweight's own directories.
+/// Free space is not a condition of saving: it is checked per download.
 pub fn validate_choice(
     paths: &DataPaths,
     requested: Option<&str>,
@@ -52,7 +52,10 @@ pub fn validate_choice(
         paths.data_dir(),
         &paths.downloads_dir(),
     )?;
-    storage::prepare(&chosen, storage::smallest_pinned_model())?;
+    // No free-space minimum here: how much room is needed depends on the
+    // download, so it is checked against that download's size when it starts.
+    // The free space is reported back so the operator can judge it.
+    storage::prepare(&chosen, 0)?;
     Ok(Some(chosen))
 }
 

@@ -71,10 +71,33 @@ pub struct Fetched {
 /// holds by construction: there is nothing here to await.
 pub type ProgressSink<'a> = &'a (dyn Fn(u64, Option<u64>) + Send + Sync);
 
+/// Asked once the size of the transfer is known, before a byte is written:
+/// `(still_to_come, total)`. Returning an error stops the download with the
+/// partial file left exactly as it was, so a refusal for lack of space costs
+/// nothing and the transfer resumes once space is freed.
+pub type SpaceGuard<'a> = &'a (dyn Fn(u64, u64) -> Result<(), DownloadError> + Send + Sync);
+
 /// Download `fetch.url` to `fetch.destination`, resuming if a partial exists.
 pub async fn fetch(
     client: &reqwest::Client,
     request: Fetch<'_>,
+    progress: ProgressSink<'_>,
+    cancel: &CancellationToken,
+) -> Result<Fetched, DownloadError> {
+    fetch_checked(client, request, &|_, _| Ok(()), progress, cancel).await
+}
+
+/// [`fetch`], asking `guard` whether the rest of the file fits before writing.
+///
+/// The size comes from [`Fetch::total_size`] when the caller recorded one, and
+/// otherwise from the response's `Content-Length` (plus what is already on
+/// disk, for a resumed range). A response that states no length at all is not
+/// guarded — there is nothing to compare — and a disk that fills during such a
+/// transfer is still reported as [`DownloadError::LowDisk`].
+pub async fn fetch_checked(
+    client: &reqwest::Client,
+    request: Fetch<'_>,
+    guard: SpaceGuard<'_>,
     progress: ProgressSink<'_>,
     cancel: &CancellationToken,
 ) -> Result<Fetched, DownloadError> {
@@ -144,6 +167,11 @@ pub async fn fetch(
             .content_length()
             .map(|len| len.saturating_add(written))
     });
+
+    // Before the partial file is opened, so a refusal leaves it untouched.
+    if let Some(total) = total {
+        guard(total.saturating_sub(written), total)?;
+    }
 
     let mut file = tokio::fs::OpenOptions::new()
         .create(true)

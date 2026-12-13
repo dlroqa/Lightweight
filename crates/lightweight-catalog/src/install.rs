@@ -317,19 +317,41 @@ impl Installer {
         }
 
         let staged = destination.staging_dir.join(&plan.file_name);
+        let partial = lightweight_download::partial_path(&staged);
         if destination.custom {
             refuse_links(&staged)?;
-            refuse_links(&lightweight_download::partial_path(&staged))?;
-            if let Some(total) = plan.total_size {
-                let already = std::fs::metadata(lightweight_download::partial_path(&staged))
-                    .map(|meta| meta.len())
-                    .unwrap_or(0);
-                storage::ensure_space(&destination.models_dir, total.saturating_sub(already))
-                    .map_err(|problem| CatalogError::StorageUnavailable { problem })?;
-            }
+            refuse_links(&partial)?;
+        }
+        // When the size is recorded in advance, refuse before any request is
+        // made. Bytes already in a partial file from an earlier attempt count
+        // towards it: resuming needs only the rest.
+        let room = Room::of(destination);
+        if let Some(total) = plan.total_size {
+            let already = std::fs::metadata(&partial)
+                .map(|meta| meta.len())
+                .unwrap_or(0);
+            room.check(total.saturating_sub(already), total)
+                .map_err(|problem| CatalogError::StorageUnavailable { problem })?;
         }
         let sink = progress.clone();
-        let fetched = lightweight_download::fetch(
+        // And when the size is only learned from the response, check then,
+        // before a byte is written. With no size at all there is nothing to
+        // check; a disk that fills mid-transfer is reported below.
+        let guard_room = room.clone();
+        let guard = move |remaining: u64, total: u64| {
+            guard_room
+                .check(remaining, total)
+                .map_err(|problem| match problem {
+                    storage::StorageProblem::InsufficientSpace { path, needed, .. } => {
+                        lightweight_download::DownloadError::LowDisk { path, needed }
+                    }
+                    other => lightweight_download::DownloadError::io(
+                        other.to_string(),
+                        std::io::Error::other("storage check"),
+                    ),
+                })
+        };
+        let fetched = lightweight_download::fetch_checked(
             &self.client,
             Fetch {
                 url: &plan.url,
@@ -338,12 +360,14 @@ impl Installer {
                 total_size: plan.total_size,
                 what: "the model",
             },
+            &guard,
             &(move |downloaded, total| {
                 let _ = sink.try_send(InstallProgress::Downloading { downloaded, total });
             }) as ProgressSink<'_>,
             cancel,
         )
-        .await?;
+        .await
+        .map_err(|err| room.explain(err))?;
 
         // A link that redirected to an error page produces a perfectly valid
         // file that is not a model. Checked before it is moved into the models
@@ -572,6 +596,72 @@ pub fn read_header(path: &Path) -> Result<ModelMetadata, CatalogError> {
     })
 }
 
+/// The disk space a download needs, and where.
+///
+/// The partial file grows in the staging directory, so that filesystem must
+/// hold what is still to come. When the models directory is on another
+/// filesystem the finished file is *copied* there (see [`move_into_place`]), so
+/// that one must hold the whole file as well. When it cannot be told whether
+/// the two are one filesystem, only the staging side is checked.
+#[derive(Clone, Debug)]
+struct Room {
+    staging: PathBuf,
+    models: PathBuf,
+    separate: bool,
+}
+
+impl Room {
+    fn of(destination: &Destination) -> Self {
+        Self {
+            staging: destination.staging_dir.clone(),
+            models: destination.models_dir.clone(),
+            separate: storage::same_filesystem(&destination.staging_dir, &destination.models_dir)
+                == Some(false),
+        }
+    }
+
+    fn check(&self, remaining: u64, total: u64) -> Result<(), storage::StorageProblem> {
+        let staging = if self.staging.is_dir() {
+            &self.staging
+        } else {
+            &self.models
+        };
+        storage::ensure_space(staging, remaining)?;
+        if self.separate {
+            storage::ensure_space(&self.models, total)?;
+        }
+        Ok(())
+    }
+
+    /// Say a full disk in terms of the location, not of a write call.
+    ///
+    /// The download layer can only report `ENOSPC` as "low disk" with no path,
+    /// because it sees a failed write. Here the directory is known.
+    fn explain(&self, err: lightweight_download::DownloadError) -> CatalogError {
+        match err {
+            lightweight_download::DownloadError::LowDisk { path, .. }
+                if path.as_os_str().is_empty() =>
+            {
+                CatalogError::StorageUnavailable {
+                    problem: storage::StorageProblem::DiskFull {
+                        path: self.staging.clone(),
+                    },
+                }
+            }
+            lightweight_download::DownloadError::LowDisk { path, needed } => {
+                CatalogError::StorageUnavailable {
+                    problem: storage::StorageProblem::InsufficientSpace {
+                        available: storage::available_bytes(&path).unwrap_or(0),
+                        path,
+                        needed,
+                    },
+                }
+            }
+            other => CatalogError::Download(other),
+        }
+    }
+}
+
 /// Refuse to write through a symbolic link at `path`.
 ///
 /// In an operator-chosen directory that other accounts may be able to write
@@ -787,6 +877,7 @@ fn host_of(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lightweight_core::Actionable as _;
 
     #[test]
     fn a_display_name_never_carries_the_link_or_its_token() {
@@ -1019,6 +1110,100 @@ mod tests {
             !destination.staging_dir.join("m.gguf.part").exists(),
             "refused before a partial file was opened"
         );
+    }
+
+    /// A plan for a known size, to a host where nothing listens: the request
+    /// itself fails at once, so whichever check runs first decides the code.
+    fn sized_plan(total: u64) -> Plan {
+        Plan {
+            id: "m".into(),
+            file_name: "m.gguf".into(),
+            url: "https://127.0.0.1:9/m.gguf".into(),
+            expected_sha256: Some("a".repeat(64)),
+            total_size: Some(total),
+            integrity: Integrity::Manifest,
+            source: Source::Link {
+                url: "https://127.0.0.1:9/m.gguf".into(),
+            },
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_partial_file_already_on_disk_counts_towards_the_space_needed() {
+        const MIB: u64 = 1024 * 1024;
+        let scratch = Scratch::new("resume-space");
+        let chosen = scratch.0.join("chosen");
+        std::fs::create_dir_all(&chosen).expect("dir");
+        let destination = crate::storage::prepare(&chosen, 0).expect("usable");
+        let installer =
+            Installer::new(scratch.0.join("m"), scratch.0.join("d")).expect("installer");
+        let (progress, _updates) = mpsc::channel(8);
+        let partial = destination.staging_dir.join("m.gguf.part");
+
+        // Without a partial file, 16 MiB more than is free does not fit.
+        let free = crate::storage::available_bytes(&chosen).expect("statvfs");
+        let err = installer
+            .fetch_into(
+                &sized_plan(free + 16 * MIB),
+                &destination,
+                None,
+                &progress,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect_err("too big");
+        assert_eq!(err.code(), "storage_insufficient_space", "{err}");
+        assert!(err.to_string().contains("chosen"), "{err}");
+
+        // With 64 MiB already downloaded, the same overshoot fits: only the rest
+        // is needed. The file is sparse, so it costs no real space, and the
+        // request then fails for the reason that is really there.
+        std::fs::File::create(&partial)
+            .and_then(|file| file.set_len(64 * MIB))
+            .expect("sparse partial");
+        let free = crate::storage::available_bytes(&chosen).expect("statvfs");
+        let err = installer
+            .fetch_into(
+                &sized_plan(free + 16 * MIB),
+                &destination,
+                None,
+                &progress,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect_err("nothing listens on port 9");
+        assert_eq!(err.code(), "download_failed", "{err}");
+        assert_eq!(
+            std::fs::metadata(&partial).expect("kept").len(),
+            64 * MIB,
+            "the partial file is kept for the next attempt"
+        );
+    }
+
+    #[test]
+    fn a_disk_that_fills_mid_transfer_is_said_in_terms_of_the_location() {
+        let room = Room {
+            staging: PathBuf::from("/mnt/model-storage/.lightweight-partial"),
+            models: PathBuf::from("/mnt/model-storage"),
+            separate: false,
+        };
+        // What the download layer can say about ENOSPC: no path, no size.
+        let err = room.explain(lightweight_download::DownloadError::LowDisk {
+            path: PathBuf::new(),
+            needed: 0,
+        });
+        assert_eq!(err.code(), "storage_insufficient_space");
+        let said = err.to_string();
+        assert!(said.contains("/mnt/model-storage"), "{said}");
+        assert!(
+            said.contains("filled up") && said.contains("resumes"),
+            "{said}"
+        );
+
+        // Anything else passes through with its own code.
+        let other = room.explain(lightweight_download::DownloadError::Cancelled);
+        assert_eq!(other.code(), "cancelled");
     }
 
     #[cfg(unix)]

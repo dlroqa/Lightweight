@@ -118,9 +118,8 @@ impl Actionable for CatalogError {
             Self::AliasIsModelId { .. } => "alias_is_model_id",
             Self::ModelIdIsAlias { .. } => "model_id_is_alias",
             Self::StorageUnavailable { problem } => match problem {
-                crate::storage::StorageProblem::InsufficientSpace { .. } => {
-                    "storage_insufficient_space"
-                }
+                crate::storage::StorageProblem::InsufficientSpace { .. }
+                | crate::storage::StorageProblem::DiskFull { .. } => "storage_insufficient_space",
                 _ => "storage_unavailable",
             },
             Self::StorageConfigUnreadable { .. } => "storage_config_unreadable",

@@ -14,9 +14,12 @@ All notable changes to this project are documented in this file.
   `hermes config storage [set <dir>|reset]` and
   `GET/PUT /api/v1/gateway/storage`. Changing it moves nothing: installed and
   imported models stay where they are, and a download in progress keeps its
-  destination. The directory must already exist and be writable. A missing,
-  unwritable or full directory is reported by name and never replaced by the
-  default. Only the gateway's own machine may change it, as with the bind
+  destination. The directory must already exist and be writable. Free space is
+  checked for each download against its size, when known in advance or from
+  the response, counting any partial file already on disk. A disk that fills
+  mid-transfer is reported as such, with the partial file kept for resume. A
+  missing, unwritable or full directory is reported by name and never replaced
+  by the default. Only the gateway's own machine may change it, as with the bind
   configuration. **Browse** is offered only when the desktop window shares the
   gateway's filesystem. See `docs/MODEL_STORAGE.md`.
 

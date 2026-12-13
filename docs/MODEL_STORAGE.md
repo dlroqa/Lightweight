@@ -55,13 +55,29 @@ A path is accepted only if it:
   there would fill the system disk with the downloads you moved off it;
 - is **writable** by the account the gateway runs as (checked by creating and
   removing a small probe file);
-- has room for at least the smallest pinned model;
 - is not Lightweight's own configuration directory, its data directory itself,
   or the default partial-download directory.
 
+Free space is **not** a condition of saving a directory, because how much is
+needed depends on the download. It is checked per download instead:
+
+- **Size known in advance** (pinned models, and links whose host publishes a
+  size): before any request is made, the free space must cover the rest of
+  the file. Bytes already in a partial file from an earlier attempt count
+  towards it.
+- **Size learned from the response** (`Content-Length`): checked when the
+  response arrives, before a byte is written.
+- **No size at all:** nothing can be checked in advance. If the disk fills
+  mid-transfer, the job fails with `storage_insufficient_space` and says the
+  disk holding the location filled up. The partial file is kept, so the
+  download resumes once space is freed.
+- When partial files and finished models are on different filesystems (the
+  default cache and data directories can be), the models side must also hold
+  the whole file, because it is copied there.
+
 Before every download the directory is checked again. If it is missing,
-unwritable, or too small for a download of known size, the job fails with
-`storage_unavailable` or `storage_insufficient_space` and names the directory.
+unwritable, or too small, the job fails with `storage_unavailable` or
+`storage_insufficient_space` and names the directory.
 **There is no fallback to the default location.** An unreadable `storage.json`
 fails downloads with `storage_config_unreadable` for the same reason.
 

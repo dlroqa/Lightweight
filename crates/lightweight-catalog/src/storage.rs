@@ -27,6 +27,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use lightweight_core::units::Bytes;
 use serde::Serialize;
 
 /// The private directory, inside a chosen location, that partial downloads are
@@ -82,14 +83,24 @@ pub enum StorageProblem {
     NotWritable { path: PathBuf, reason: String },
 
     #[error(
-        "{} has {available} bytes free, and {needed} are needed",
-        path.display()
+        "{} has {} free, and this download needs {} more",
+        path.display(),
+        Bytes(*available),
+        Bytes(*needed)
     )]
     InsufficientSpace {
         path: PathBuf,
         available: u64,
         needed: u64,
     },
+
+    /// The disk filled while the transfer was running, so its size was not
+    /// known in advance or something else used the space meanwhile.
+    #[error(
+        "the disk holding {} filled up during the download. The partial file was kept, so the download resumes once space is freed",
+        path.display()
+    )]
+    DiskFull { path: PathBuf },
 
     #[error("{} cannot hold models: {reason}", path.display())]
     Reserved { path: PathBuf, reason: String },
@@ -105,6 +116,7 @@ impl StorageProblem {
             Self::NotADirectory { .. } => "storage_path_not_directory",
             Self::NotWritable { .. } => "storage_path_not_writable",
             Self::InsufficientSpace { .. } => "storage_insufficient_space",
+            Self::DiskFull { .. } => "storage_disk_full",
             Self::Reserved { .. } => "storage_path_reserved",
         }
     }
@@ -270,15 +282,20 @@ pub fn available_bytes(dir: &Path) -> Option<u64> {
         .map(|space| space.available.get())
 }
 
-/// The smallest download that could ever be asked of a location: the smallest
-/// pinned model. A directory with less free than this cannot hold any model
-/// this build offers, so saving it as the location is refused up front.
-pub fn smallest_pinned_model() -> u64 {
-    crate::manifest::MODELS
-        .iter()
-        .map(|model| model.size)
-        .min()
-        .unwrap_or(0)
+/// Whether two existing paths are on one filesystem; `None` when it cannot be
+/// told (a path is missing, or the platform gives no device id here).
+#[cfg(unix)]
+pub fn same_filesystem(left: &Path, right: &Path) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    let left = std::fs::metadata(left).ok()?;
+    let right = std::fs::metadata(right).ok()?;
+    Some(left.dev() == right.dev())
+}
+
+/// Whether two existing paths are on one filesystem; never knowable here.
+#[cfg(not(unix))]
+pub fn same_filesystem(_left: &Path, _right: &Path) -> Option<bool> {
+    None
 }
 
 fn probe_writable(dir: &Path) -> Result<(), StorageProblem> {
@@ -531,11 +548,10 @@ mod tests {
     }
 
     #[test]
-    fn a_location_without_room_for_any_model_is_refused() {
+    fn a_minimum_that_cannot_be_met_is_refused() {
         let temp = TempDir::new("space");
         let err = prepare(&temp.0, u64::MAX).expect_err("no disk is that big");
         assert_eq!(err.code(), "storage_insufficient_space");
-        assert!(smallest_pinned_model() > 0);
     }
 
     #[test]
