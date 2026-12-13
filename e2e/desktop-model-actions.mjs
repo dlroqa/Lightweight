@@ -371,6 +371,9 @@ async function scenario({ app, page, host, at, theme, fixtures }) {
   await page.locator("#alias-edit").fill("Spark-renamed");
   await details.getByRole("button", { name: "Save" }).click();
   await waitFor(T("the alias rename is saved"), async () => (await byAlias("Spark-renamed"))?.id === spark.id || "not yet");
+  // The panel's own answer, before typing again: it resets the field to the
+  // saved name when the response arrives.
+  await page.getByText("Saved. Clients now see this model as “Spark-renamed”.").waitFor({ timeout: TIMEOUT });
   await page.locator("#alias-edit").fill("Spark");
   await details.getByRole("button", { name: "Save" }).click();
   await waitFor(T("the alias is put back"), async () => (await byAlias("Spark"))?.id === spark.id || "not yet");
