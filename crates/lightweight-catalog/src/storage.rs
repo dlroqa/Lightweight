@@ -107,6 +107,16 @@ pub enum StorageProblem {
 }
 
 impl StorageProblem {
+    /// What became of the download, for the sentence that reports it. Every
+    /// problem but a disk that filled mid-transfer is found before a byte is
+    /// written; that one has written bytes, and keeps them for a resume.
+    pub const fn outcome(&self) -> &'static str {
+        match self {
+            Self::DiskFull { .. } => "so the download stopped",
+            _ => "so nothing was downloaded",
+        }
+    }
+
     /// A stable code a client can branch on.
     pub const fn code(&self) -> &'static str {
         match self {

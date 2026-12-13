@@ -1201,6 +1201,9 @@ mod tests {
             said.contains("filled up") && said.contains("resumes"),
             "{said}"
         );
+        // Bytes were written and kept, so it must not claim otherwise.
+        assert!(!said.contains("nothing was downloaded"), "{said}");
+        assert!(said.contains("so the download stopped"), "{said}");
 
         // Anything else passes through with its own code.
         let other = room.explain(lightweight_download::DownloadError::Cancelled);

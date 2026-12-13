@@ -64,12 +64,14 @@ pub enum CatalogError {
 
     /// The storage location a download was going to use cannot be used.
     ///
-    /// Raised before any bytes move, and never answered by writing somewhere
+    /// Raised before any bytes move (or, for a disk that fills mid-transfer,
+    /// with the partial file kept), and never answered by writing somewhere
     /// else: the operator chose this location, usually to keep downloads off
     /// another disk, so a silent fallback would defeat the setting.
     #[error(
-        "the model storage location cannot be used, so nothing was downloaded: {problem}. \
-         Fix it, or choose another location on the Models page; Lightweight does not fall back to another directory"
+        "the model storage location cannot be used, {}: {problem}. \
+         Fix it, or choose another location on the Models page; Lightweight does not fall back to another directory",
+        .problem.outcome()
     )]
     StorageUnavailable {
         problem: crate::storage::StorageProblem,

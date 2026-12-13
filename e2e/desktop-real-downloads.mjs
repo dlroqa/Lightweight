@@ -1058,7 +1058,8 @@ async function importScenario({ app, page, fixture, theme, T, row, pill, newJob,
  * - Size known from Content-Length: refused before a byte is written, by name,
  *   with what is free and what is needed.
  * - Size unknown (chunked): the transfer runs until the disk is full, the job
- *   fails as "the disk filled up", the partial file is kept for a resume, and
+ *   fails (storage_insufficient_space) saying the disk filled up, the partial
+ *   file is kept for a resume, and
  *   nothing is written anywhere else (no silent fallback to the default).
  */
 async function diskFullScenario({ page, host, at, hostPort, T, row, pill, startFromPanel, newJob, settledAs, dismiss }) {
@@ -1092,7 +1093,11 @@ async function diskFullScenario({ page, host, at, hostPort, T, row, pill, startF
   const unknownId = await newJob("full-unknown.gguf");
   check(await waitFor(T("the unknown-size download fails"), settledAs(unknownId, "failed"), TIMEOUT * 2), T("a download that fills the disk fails"));
   const unknownError = (await job(unknownId)).status?.error;
-  check(unknownError?.code === "storage_disk_full", T(`as storage_disk_full (${unknownError?.code}: ${unknownError?.message})`));
+  // The documented code for both space problems; the message tells them apart.
+  check(unknownError?.code === "storage_insufficient_space", T(`as storage_insufficient_space (${unknownError?.code})`));
+  const said = String(unknownError?.message ?? "");
+  check(said.includes("filled up during the download") && said.includes("partial file was kept"), T(`saying the disk filled up and the partial is kept (${said})`));
+  check(!said.includes("nothing was downloaded"), T("and not that nothing was downloaded"));
   const partial = join(DISKFULL_DIR, ".lightweight-partial", "full-unknown.gguf.part");
   const kept = (await stat(partial).catch(() => null))?.size ?? 0;
   check(kept > 0 && kept < payload.length, T(`the partial file is kept on the full volume for a resume (${kept} bytes)`));
