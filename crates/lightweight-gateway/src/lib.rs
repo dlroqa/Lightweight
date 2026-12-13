@@ -185,8 +185,13 @@ pub fn app(state: Arc<GatewayState>) -> Router {
         // This has to be the outermost layer. It removes a marker supplied by
         // a client before adding one only for an actual loopback peer, so a
         // remote caller cannot turn an unauthenticated request into panel
-        // access by copying the header name.
-        .layer(axum::middleware::from_fn(mark_loopback_control))
+        // access by copying the header name. It is handed the proxy trust as
+        // its own state because the `Extension` above sits *inside* it and is
+        // not on the request yet when this runs.
+        .layer(axum::middleware::from_fn_with_state(
+            trust_forwarded,
+            mark_loopback_control,
+        ))
 }
 
 /// Whether a request is bound for the panel's own control API under `/api/v1`.
@@ -211,19 +216,43 @@ fn is_panel_management_path(path: &str) -> bool {
 /// page that can load the panel. A process on the gateway's loopback interface
 /// is already inside the machine boundary, so it may use the control API
 /// without a bearer token. Remote requests remain subject to normal auth.
+///
+/// Behind a trusted proxy (`--behind-proxy`) a loopback socket is no longer
+/// proof of a local caller: the tunnel's connector runs on this machine, so
+/// every request it relays arrives from `127.0.0.1`. The decision is therefore
+/// the same one the machine-only controls make, [`PeerKey::from_request`], so
+/// the two can never disagree about who "this machine" is: a request carrying
+/// `CF-Connecting-IP` (once, twice, valid or not) or any other header a proxy
+/// adds ([`scheduler::RELAY_HEADERS`]) is relayed, never marked, and the key the
+/// gateway was started with applies to it. A process on this machine that talks
+/// to the gateway directly sends none of those and keeps its key-free access to
+/// the panel's surface; a local client that adds one only gives up its own
+/// exemption. The proxy must set (or overwrite) `CF-Connecting-IP` on every
+/// request it relays, as Cloudflare's edge does (it refuses a request whose
+/// client sent its own copy): a proxy that adds no header at all
+/// cannot be told from a local process, and is not supported. Without trust the
+/// headers are not consulted, as before, though seeing them is logged once.
+///
+/// [`PeerKey::from_request`]: scheduler::PeerKey::from_request
 async fn mark_loopback_control(
+    axum::extract::State(TrustForwarded(trust_forwarded)): axum::extract::State<TrustForwarded>,
     mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     let is_panel_management = is_panel_management_path(request.uri().path());
-    let is_loopback = request
+    let socket = request
         .extensions()
         .get::<ConnectInfo<std::net::SocketAddr>>()
-        .is_none_or(|ConnectInfo(peer)| peer.ip().is_loopback());
+        .map(|ConnectInfo(peer)| *peer);
+    let is_local =
+        scheduler::PeerKey::from_request(socket, request.headers(), trust_forwarded).is_local();
+    if !trust_forwarded && is_local && scheduler::is_relayed(request.headers()) {
+        warn_unconfigured_proxy();
+    }
 
     let headers = request.headers_mut();
     headers.remove(routes::LOCAL_CONTROL_HEADER);
-    if is_panel_management && is_loopback {
+    if is_panel_management && is_local {
         headers.insert(
             HeaderName::from_static(routes::LOCAL_CONTROL_HEADER),
             HeaderValue::from_static("1"),
@@ -231,6 +260,28 @@ async fn mark_loopback_control(
     }
 
     next.run(request).await
+}
+
+/// Say, once per process, that a loopback request arrived through a proxy the
+/// gateway was not told about.
+///
+/// Without `--behind-proxy` every loopback caller is this machine, so a tunnel
+/// pointed at such a gateway relays the internet into the key-free panel
+/// surface. Nothing is refused here, because a gateway not behind a proxy must
+/// keep serving its local clients exactly as before. The log line is what tells
+/// an operator their tunnel needs the flag.
+fn warn_unconfigured_proxy() {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            target: lightweight_observability::targets::API,
+            "a loopback request carried proxy headers (such as CF-Connecting-IP or \
+             X-Forwarded-For), but this gateway was not started with --behind-proxy, \
+             so it treats every request the proxy relays as coming from this machine. \
+             If a tunnel or reverse proxy publishes this gateway, restart it with \
+             --behind-proxy (or HERMES_BEHIND_PROXY=1)"
+        );
+    }
 }
 
 /// Count a request as in flight until its response body has been delivered.
