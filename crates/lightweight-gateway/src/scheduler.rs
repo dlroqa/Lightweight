@@ -109,7 +109,7 @@ impl PeerKey {
     /// value that is not a usable client address, because it does not parse or
     /// because it claims loopback or the unspecified address, is never this
     /// machine. Such a request gets the shared [`Self::UNKNOWN_RELAYED`] key,
-    /// which is not local. Before 0.8.2 a value like that fell back to the
+    /// which is not local. Before 0.9.0 a value like that fell back to the
     /// loopback socket and read as local, which let a valid ordinary key reach
     /// the machine-only controls through a proxy that passed a client's header on.
     pub fn resolve(
@@ -1329,7 +1329,7 @@ mod tests {
         );
     }
 
-    /// Until 0.8.2 this test was `a_garbage_forwarded_header_falls_back_to_the_socket`
+    /// Until 0.9.0 this test was `a_garbage_forwarded_header_falls_back_to_the_socket`
     /// and asserted `is_local()`. That expectation was the machine-only
     /// authorization bypass: behind a proxy the socket is always loopback, so
     /// falling back to it made any request with an unusable header "this
