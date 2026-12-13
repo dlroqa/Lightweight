@@ -11,6 +11,7 @@
 /e2e/desktop-downloads
 /e2e/desktop-real-downloads
 /e2e/desktop-real-host
+/e2e/desktop-model-actions
 /fixtures/generated
 /runtime
 *.gguf

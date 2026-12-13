@@ -28,6 +28,7 @@ pub mod request_id;
 pub mod routes;
 pub mod scheduler;
 pub mod state;
+pub mod storage;
 pub mod store_api;
 pub mod stream;
 pub mod system;
@@ -148,6 +149,10 @@ pub fn app(state: Arc<GatewayState>) -> Router {
         .route(
             "/api/v1/gateway/config",
             get(store_api::get_config).put(store_api::save_config),
+        )
+        .route(
+            "/api/v1/gateway/storage",
+            get(store_api::get_storage).put(store_api::save_storage),
         )
         .route(
             "/api/v1/gateway/keys",

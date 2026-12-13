@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && npm run test && vite build",
-    "test": "node --experimental-strip-types --test src/screens/router/*.test.ts src/screens/downloads/*.test.ts",
+    "test": "node --experimental-strip-types --test src/screens/router/*.test.ts src/screens/downloads/*.test.ts src/screens/models/*.test.ts",
     "typecheck": "tsc --noEmit",
     "preview": "vite preview"
   },

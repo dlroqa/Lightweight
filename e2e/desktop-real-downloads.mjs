@@ -19,15 +19,30 @@
 // The scenario runs once per theme, each pass with its own file names, so each
 // theme gets a screenshot of every state.
 //
+// Each pass ends by choosing a model storage location with the Models page's
+// own control (Browse, with the native dialog answered by the test, then Save
+// location) in a fresh temporary directory, and following a real download into
+// it: the partial file there, cancel and resume, the setting changed back while
+// the job runs (the job keeps its destination), the catalog's path, and the
+// earlier model left where it was. Invalid and unwritable locations are refused
+// on screen. Then a file is imported with the import path's own Browse (the
+// native dialog answered by the test), by typing, and refused when it is not
+// GGUF; a gateway the shell cannot prove is local gets no picker. Finally the app is relaunched on the same data directory to prove
+// the setting persists. Screenshots: storage-<theme>[-min].png and
+// storage-error-*.png (with -section crops), storage-after-restart.png.
+//
 // Environment: ELECTRON_BIN, APP_DIR, GATEWAY_PORT, OUT_DIR, CERT_DIR (ca.pem,
-// host.key, host.pem, untrusted.key, untrusted.pem), FIXTURE (a GGUF), and the
+// host.key, host.pem, untrusted.key, untrusted.pem), FIXTURE (a GGUF),
+// STORAGE_ROOT (where the chosen storage directories are made; default the
+// system temporary directory, never under the app's data directory), and the
 // app's own environment (HERMES_GATEWAY_HOME, HERMES_PORT, HERMES_BIN,
 // HERMES_WEB_ROOT, SSL_CERT_FILE) passed through.
 
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { createWriteStream } from "node:fs";
-import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, sep } from "node:path";
 import { _electron as electron } from "playwright";
 
 import { ControlledHost } from "./controlled-host.mjs";
@@ -47,6 +62,12 @@ const FIXTURE = required("FIXTURE");
 const HOME = required("HERMES_GATEWAY_HOME");
 required("SSL_CERT_FILE");
 const TIMEOUT = Number(process.env.RENDER_SETTLE_MS ?? 30000);
+// Where the chosen storage directories are made: outside the app's data
+// directory, as a mounted drive would be.
+const STORAGE_ROOT = process.env.STORAGE_ROOT ?? tmpdir();
+// A directory on a small, really full-able filesystem (a 1 MiB tmpfs the CI
+// script mounts). Unset: the disk-full step is skipped and says so.
+const DISKFULL_DIR = process.env.DISKFULL_DIR ?? "";
 
 // A stand-in for a token in a link's query string. It must never reach the
 // job list, the catalog, the panel or a log.
@@ -156,7 +177,7 @@ async function main() {
   const log = createWriteStream(join(OUT_DIR, "desktop-real-downloads.log"));
   const env = { ...process.env };
   delete env.ELECTRON_RUN_AS_NODE;
-  for (const own of ["ELECTRON_BIN", "APP_DIR", "GATEWAY_PORT", "OUT_DIR", "CERT_DIR", "FIXTURE"]) delete env[own];
+  for (const own of ["ELECTRON_BIN", "APP_DIR", "GATEWAY_PORT", "OUT_DIR", "CERT_DIR", "FIXTURE", "STORAGE_ROOT", "DISKFULL_DIR"]) delete env[own];
 
   console.log("== desktop: real downloads from a controlled https host ==");
   const app = await electron.launch({ executablePath: ELECTRON_BIN, args: [APP_DIR], env, timeout: TIMEOUT * 2 });
@@ -165,6 +186,7 @@ async function main() {
 
   let sampling = true;
   let page;
+  let persistDir = null;
   const samplers = [];
   try {
     page = await app.firstWindow({ timeout: TIMEOUT * 2 });
@@ -212,6 +234,11 @@ async function main() {
       check(colour === PAINTED[theme], `${theme}: the panel painted the ${theme} theme (--text ${colour})`);
     }
 
+    // A location saved now must still be the setting after a restart.
+    persistDir = await mkdtemp(join(STORAGE_ROOT, "lw-storage-persist-"));
+    const saved = await putStorage(persistDir);
+    check(saved.status === 200 && saved.json?.custom === persistDir, `a location saved before a restart is accepted (${saved.status})`);
+
     // Nothing anywhere repeats the link's token: not the jobs, the catalog,
     // the panel's text, the app's log or any file the Gateway wrote.
     const exposed = [
@@ -242,6 +269,8 @@ async function main() {
     await untrusted.close();
     log.end();
   }
+
+  if (persistDir) await persistence(env, persistDir);
 
   // The app's log is checked after it has closed, so it is complete.
   const appLog = await readFile(join(OUT_DIR, "desktop-real-downloads.log"), "utf8").catch(() => "");
@@ -495,6 +524,8 @@ async function scenario({ app, page, host, untrusted, at, hostPort, untrustedPor
   const resumedModel = (await job(resumeId)).status.model;
   const resumed = (await models()).find((model) => model.id === resumedModel);
   check(resumed?.sha256 === digest && resumed?.verified === true, T("the resumed file passes the digest check"));
+  // The alias given to the first download is not carried into later ones.
+  check(resumed && (resumed.alias ?? null) === null, T(`a download started with no alias gets none (${resumed?.alias})`));
   const reports = (observed.api[resumeId] ?? []).filter((s) => s.startsWith("downloading "));
   const lowest = Math.min(...reports.map((s) => Number(s.split(" ")[1].split("/")[0])));
   check(reports.length === 0 || lowest >= kept, T(`the resumed job never reported fewer bytes than were kept (lowest ${lowest})`));
@@ -574,8 +605,512 @@ async function scenario({ app, page, host, untrusted, at, hostPort, untrustedPor
   await shoot("corrupt");
   await dismiss(corruptId);
 
+  // --- 8. a custom model storage location ----------------------------------
+  await storageScenario({ app, page, host, at, hostPort, fixture, digest, size, theme, T, shoot, row, pill, startFromPanel, newJob, downloading, rowShowsJob, settledAs, dismiss });
+
+  // --- 9. importing a file already on this machine ---------------------------
+  await importScenario({ app, page, fixture, theme, T, row, pill, newJob, settledAs, dismiss });
+
+  // --- 10. a really full disk (CI only: a tiny tmpfs the script mounts) -----
+  if (DISKFULL_DIR && theme === "light") {
+    await diskFullScenario({ page, host, at, hostPort, T, row, pill, startFromPanel, newJob, settledAs, dismiss });
+  } else if (theme === "light") {
+    console.log("  NOT RUN: the real disk-full step (DISKFULL_DIR is not set; the CI script mounts a tmpfs for it)");
+  }
+
   check((await page.locator("tr.pending-row").count()) === 0, T("every outcome is settled and put away"));
   await shoot("final");
+}
+
+/** `GET /api/v1/gateway/storage`. */
+const storage = async () => (await api("/api/v1/gateway/storage")).json;
+/** `PUT /api/v1/gateway/storage` from this process, which is on the gateway's loopback. */
+const putStorage = (path) =>
+  api("/api/v1/gateway/storage", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ path }),
+  });
+const sha256Of = async (path) => createHash("sha256").update(await readFile(path)).digest("hex");
+const exists = (path) => stat(path).then(() => true, () => false);
+/** Whether `path` is inside `dir`, comparing the real paths of both. */
+async function inside(path, dir) {
+  const real = await realpath(dir).catch(() => dir);
+  return [dir, real].some((root) => path === root || path.startsWith(`${root}${sep}`));
+}
+
+/** Open the Add model form if it is closed; close it if asked. */
+async function addForm(page, open) {
+  const isOpen = (await page.locator("#model-url").count()) > 0;
+  if (isOpen !== open) await page.getByRole("button", { name: "Add model" }).click();
+  if (open) await page.locator("#storage-path").waitFor({ timeout: TIMEOUT });
+  else await page.locator("#model-url").waitFor({ state: "detached", timeout: TIMEOUT });
+}
+
+/**
+ * Choose a directory with the real Save location control, and watch a real
+ * download land there: its partial file, cancel and resume, a setting changed
+ * mid-transfer, the catalog's path, and the models that were already installed.
+ * Ends with the default restored, so the next pass starts where this one did.
+ */
+async function storageScenario(ctx) {
+  const { app, page, host, at, hostPort, fixture, digest, size, theme, T, row, startFromPanel, newJob, downloading, rowShowsJob, settledAs, dismiss } = ctx;
+  const section = page.locator("section.storage-location");
+  const shot = async (name) => {
+    await section.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: join(OUT_DIR, `${name}.png`) });
+    await section.screenshot({ path: join(OUT_DIR, `${name}-section.png`) });
+  };
+  const danger = section.locator(".notice--danger");
+  const info = section.locator(".notice--info");
+
+  const custom = await mkdtemp(join(STORAGE_ROOT, `lw-storage-${theme}-`));
+  const before = await storage();
+  check(before?.custom === null, T(`the storage location starts at the default (${before?.effective})`));
+  check(typeof before?.effective === "string" && (await inside(before.effective, HOME)), T("the default location is under the app's own data directory"));
+  const earlier = (await models()).find((model) => model.alias === `e2e-known-${theme}`);
+  check(!!earlier && (await inside(earlier.path, HOME)), T(`a model downloaded earlier sits in the default location (${earlier?.path})`));
+
+  await addForm(page, true);
+  await waitFor(T("the field shows the effective location"), async () => (await page.locator("#storage-path").inputValue()) === before.effective || (await page.locator("#storage-path").inputValue()));
+  check((await page.locator("#storage-path").getAttribute("placeholder")) === "/mnt/model-storage", T("the placeholder is only an example"));
+  check((await section.getByText("Future downloads are saved here. Existing models stay in place.", { exact: true }).count()) === 1, T("the helper text says what the setting does"));
+
+  // A relative path: refused, in words, and nothing is saved.
+  await page.locator("#storage-path").fill("relative/models");
+  await page.getByRole("button", { name: "Save location" }).click();
+  check(await waitFor(T("a relative path is refused on screen"), async () => (await danger.count()) > 0 || "no error shown"), T("a relative path is refused with a visible error"));
+  const relative = await putStorage("relative/models");
+  check(relative.status === 400 && relative.json?.error?.code === "storage_path_not_absolute", T(`the gateway refuses it as storage_path_not_absolute (${relative.status} ${relative.json?.error?.code})`));
+  check((await storage()).custom === null, T("a refused path is not saved"));
+  await shot(`storage-error-relative-${theme}`);
+
+  // A directory the gateway cannot write to.
+  if (process.getuid?.() === 0) {
+    console.log(`  ${theme}: running as root, so a read-only directory is writable; the unwritable check is skipped`);
+  } else {
+    const locked = await mkdtemp(join(STORAGE_ROOT, `lw-locked-${theme}-`));
+    await chmod(locked, 0o555);
+    await page.locator("#storage-path").fill(locked);
+    await page.getByRole("button", { name: "Save location" }).click();
+    check(await waitFor(T("an unwritable directory is refused on screen"), async () => /writ/i.test((await danger.allInnerTexts()).join(" ")) || (await danger.allInnerTexts()).join(" | ")), T("an unwritable directory is refused with a visible error"));
+    const refused = await putStorage(locked);
+    check(refused.status === 400 && refused.json?.error?.code === "storage_path_not_writable", T(`the gateway refuses it as storage_path_not_writable (${refused.status} ${refused.json?.error?.code})`));
+    check((await storage()).custom === null, T("an unwritable path is not saved"));
+    await shot(`storage-error-unwritable-${theme}`);
+    await chmod(locked, 0o755);
+    await rm(locked, { recursive: true, force: true });
+  }
+
+  // Browse: the app started its own Gateway, so the shell can prove it shares
+  // the Gateway's machine and offers the picker. The native dialog is replaced
+  // with one that answers the test's directory; everything after is real.
+  await app.evaluate(({ dialog }, dir) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [dir] });
+  }, custom);
+  const browse = section.getByRole("button", { name: "Browse" });
+  check(await waitFor(T("Browse is offered for a Gateway on this machine"), async () => (await browse.count()) === 1 || "no Browse button"), T("Browse is offered when the Gateway runs on this machine"));
+  await browse.click();
+  await waitFor(T("the picked directory fills the field"), async () => (await page.locator("#storage-path").inputValue()) === custom || (await page.locator("#storage-path").inputValue()));
+  await page.getByRole("button", { name: "Save location" }).click();
+  check(await waitFor(T("the save is confirmed"), async () => (await info.count()) === 1 || (await danger.allInnerTexts()).join(" | ") || "nothing yet"), T("Save location confirms the new location"));
+  const chosen = await storage();
+  check(chosen?.custom === custom && chosen?.effective === custom, T(`the Gateway now saves downloads in the chosen directory (${chosen?.effective})`));
+  check(chosen?.state === "ok", T(`the chosen directory is usable (${chosen?.state})`));
+  check(chosen?.staging === join(custom, ".lightweight-partial"), T(`partial downloads are kept inside it (${chosen?.staging})`));
+  await shot(`storage-${theme}`);
+
+  // The smallest window the app allows: nothing in the control is clipped.
+  await resizeMain(app, 960, 640);
+  await waitFor(T("the window shrinks to its minimum"), async () => (await page.evaluate(() => window.innerWidth)) <= 960 || "still wide");
+  await section.scrollIntoViewIfNeeded();
+  const fit = await section.evaluate((el) => {
+    const box = el.getBoundingClientRect();
+    const controls = [...el.querySelectorAll("input, button")].map((c) => c.getBoundingClientRect());
+    return {
+      clipped: controls.some((r) => r.width === 0 || r.right > box.right + 1 || r.left < box.left - 1),
+      overflow: el.scrollWidth > el.clientWidth + 1,
+      input: Math.round(el.querySelector("#storage-path").getBoundingClientRect().width),
+    };
+  });
+  check(!fit.clipped && !fit.overflow, T(`at 960×640 no storage control is clipped (${JSON.stringify(fit)})`));
+  check(fit.input >= 200, T(`at 960×640 the path field keeps a usable width (${fit.input}px)`));
+  await shot(`storage-${theme}-min`);
+  await resizeMain(app, 1440, 900);
+  await addForm(page, false);
+
+  // A real download into it, held part-way.
+  const path = `/m/custom-${theme}.gguf`;
+  const file = `custom-${theme}.gguf`;
+  const alias = `e2e-custom-${theme}`;
+  const part = Math.floor(size * 0.3);
+  const staged = join(custom, ".lightweight-partial", `${file}.part`);
+  host.route(path, fixture, { allowed: part });
+  await startFromPanel({ url: at(hostPort, path), sha256: digest, alias });
+  const firstId = await newJob(file);
+  await host.until("30% to be sent", () => host.requestsFor(path)[0]?.sent === part, TIMEOUT);
+  check(await waitFor(T("the row shows the job's progress for the custom location"), () => rowShowsJob(firstId)), T("the progress row works for a download into the chosen directory"));
+  check(await waitFor(T("the partial file is in the chosen directory"), async () => (await exists(staged)) || "not there"), T(`the partial download is kept in the chosen directory (${staged})`));
+  check((await partialOf(file)) === null, T("and not in the default location"));
+  await page.screenshot({ path: join(OUT_DIR, `storage-downloading-${theme}.png`) });
+
+  // Cancel: the partial stays where it is.
+  await row(firstId).getByRole("button", { name: /^Cancel the download of / }).click();
+  check(await waitFor(T("the custom-location download is cancelled"), settledAs(firstId, "cancelled")), T("Cancel stops a download into the chosen directory"));
+  const kept = (await stat(staged).catch(() => ({ size: 0 }))).size;
+  check(kept > 0 && kept <= part, T(`the partial file stays in the chosen directory after Cancel (${kept} bytes)`));
+  await dismiss(firstId);
+
+  // Resume, and change the setting while it runs: the job keeps its destination.
+  const most = Math.floor(size * 0.7);
+  host.allow(path, most);
+  await startFromPanel({ url: at(hostPort, path), sha256: digest, alias });
+  const resumeId = await newJob(file);
+  await host.until("the resumed request", () => host.requestsFor(path).length === 2, TIMEOUT);
+  const again = host.requestsFor(path)[1];
+  check(again.range === `bytes=${kept}-` && again.status === 206, T(`the retry resumes from the partial in the chosen directory (${again.range}, ${again.status})`));
+  await host.until("70% to be sent", () => host.requestsFor(path)[1]?.sent === most - kept, TIMEOUT);
+  await waitFor(T("the resumed job reports progress"), async () => ((await downloading(resumeId))?.downloaded ?? 0) > kept || "not yet");
+  const reset = await putStorage(null);
+  check(reset.status === 200 && reset.json?.custom === null, T(`the setting returns to the default while the download runs (${reset.status})`));
+  host.allow(path);
+  check(await waitFor(T("the resumed download succeeds"), settledAs(resumeId, "succeeded"), TIMEOUT * 2), T("the resumed download completes"));
+
+  const landed = join(custom, file);
+  check(await exists(landed), T(`the finished file is in the directory chosen when the job started (${landed})`));
+  check((await exists(landed)) && (await sha256Of(landed)) === digest, T("the file there is the exact bytes served (sha256 matches)"));
+  check(!(await exists(staged)), T("the partial file is gone once the model is in place"));
+  check(!(await walk(HOME)).some((p) => p.endsWith(`${sep}${file}`)), T("nothing was written to the default location, though the setting changed mid-transfer"));
+  const model = (await job(resumeId)).status.model;
+  const record = (await models()).find((entry) => entry.id === model);
+  check(!!record && (await inside(record.path, custom)), T(`the catalog records the file in the chosen directory (${record?.path})`));
+  check(record?.sha256 === digest && record?.verified === true, T("and records it as verified"));
+  const still = (await models()).find((entry) => entry.id === earlier?.id);
+  check(!!still && still.path === earlier?.path && still.state !== "missing", T(`the model installed earlier is untouched at its old path (${still?.path})`));
+  check((await storage()).custom === null, T("the default location applies to the next download"));
+  await waitFor(T("the finished custom-location row gives way"), async () => (await row(resumeId).count()) === 0);
+  await page.screenshot({ path: join(OUT_DIR, `storage-completed-${theme}.png`) });
+  return custom;
+}
+
+/**
+ * Relaunch the app on the same data directory: the Gateway it starts must
+ * still save downloads where the operator chose, the panel must show it, and
+ * the catalog must still list the models in that directory.
+ */
+async function persistence(env, dir) {
+  console.log("== desktop: the storage location survives a restart ==");
+  // The first app stopped the Gateway it started; the new one must start its
+  // own rather than attach to a survivor.
+  await waitFor("the first Gateway has stopped", () => fetch(`${GATEWAY}/health`).then(() => "still answering", () => true));
+  const log = createWriteStream(join(OUT_DIR, "desktop-real-downloads-restart.log"));
+  const app = await electron.launch({ executablePath: ELECTRON_BIN, args: [APP_DIR], env, timeout: TIMEOUT * 2 });
+  app.process().stdout?.pipe(log);
+  app.process().stderr?.pipe(log);
+  let page;
+  try {
+    page = await app.firstWindow({ timeout: TIMEOUT * 2 });
+    await page.waitForURL(`${GATEWAY}/**`, { timeout: TIMEOUT });
+    await page.getByText("Dashboard", { exact: true }).first().waitFor({ timeout: TIMEOUT });
+    const after = await storage();
+    check(after?.custom === dir && after?.effective === dir, `after a restart the Gateway still saves downloads in the chosen directory (${after?.effective})`);
+    await page.goto(`${GATEWAY}/#/models`, { waitUntil: "domcontentloaded" });
+    await page.getByText("Models", { exact: true }).first().waitFor({ timeout: TIMEOUT });
+    await addForm(page, true);
+    check(
+      await waitFor("the field shows the saved location after a restart", async () => (await page.locator("#storage-path").inputValue()) === dir || (await page.locator("#storage-path").inputValue())),
+      "after a restart the panel shows the saved location",
+    );
+    const placed = (await models()).filter((model) => model.alias?.startsWith("e2e-custom-"));
+    check(placed.length === 2, `the catalog still lists both models downloaded into a chosen directory (${placed.length})`);
+    for (const model of placed) {
+      check(model.state !== "missing" && (await exists(model.path)), `${model.alias} is still at ${model.path}`);
+    }
+    await page.locator("section.storage-location").scrollIntoViewIfNeeded();
+    await page.screenshot({ path: join(OUT_DIR, "storage-after-restart.png") });
+    const reset = await putStorage(null);
+    check(reset.status === 200 && reset.json?.custom === null, "the default location can be restored");
+  } catch (err) {
+    failures.push(err instanceof Error ? err.stack ?? err.message : String(err));
+    console.log(`  [FAIL] ${err}`);
+    await page?.screenshot({ path: join(OUT_DIR, "restart-failure.png") }).catch(() => {});
+  } finally {
+    await app.close().catch(() => {});
+    log.end();
+  }
+}
+
+/**
+ * Replace the native open dialog in the main process with one that answers
+ * `answer` (or throws when `answer` is "throw"), and records the options each
+ * call was given. The dialog itself is the one thing substituted: the IPC,
+ * the preload bridge, the panel and the Gateway's import are all real.
+ */
+async function answerDialog(app, answer) {
+  await app.evaluate(({ dialog }, answer) => {
+    globalThis.__lwDialogCalls = globalThis.__lwDialogCalls ?? [];
+    dialog.showOpenDialog = async (...args) => {
+      globalThis.__lwDialogCalls.push(args.length > 1 ? args[1] : args[0]);
+      if (answer === "throw") throw new Error("the picker could not open");
+      return answer;
+    };
+  }, answer);
+}
+const dialogCalls = (app) => app.evaluate(() => (globalThis.__lwDialogCalls ?? []).splice(0));
+
+/**
+ * The import path's Browse, in the real desktop app: the picker is offered for
+ * the Gateway it started, filters for .gguf, fills the field with the chosen
+ * absolute path, and leaves the field alone when cancelled or when it fails.
+ * A typed path still works, the Gateway still refuses a file that is not GGUF,
+ * and an import registers the file where it lies (nothing is copied into the
+ * storage location). A gateway the shell cannot prove is on this machine gets
+ * no picker and a note that the path is the gateway's.
+ */
+async function importScenario({ app, page, fixture, theme, T, row, pill, newJob, settledAs, dismiss }) {
+  const form = page.locator("section.add-model");
+  const pathField = page.locator("#model-path");
+  const browse = form.getByRole("button", { name: "Browse for a .gguf file on this machine" });
+  const shot = async (name) => {
+    await form.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: join(OUT_DIR, `${name}.png`) });
+    await form.screenshot({ path: join(OUT_DIR, `${name}-card.png`) });
+  };
+
+  // Two GGUF files outside every model directory, each with its own digest
+  // (the same bytes twice would be the model already installed), and a file
+  // that is not GGUF at all.
+  const dir = await mkdtemp(join(STORAGE_ROOT, `lw-import-${theme}-`));
+  const picked = join(dir, `picked-${theme}.gguf`);
+  const typed = join(dir, `typed-${theme}.gguf`);
+  const notGguf = join(dir, `notes-${theme}.gguf`);
+  await writeFile(picked, Buffer.concat([fixture, randomBytes(64)]));
+  await writeFile(typed, Buffer.concat([fixture, randomBytes(64)]));
+  await writeFile(notGguf, "this is not a model\n");
+  const storageBefore = (await storage())?.effective;
+
+  await addForm(page, true);
+  check((await form.getByText("Pinned models", { exact: false }).count()) === 0, T("the pinned list is not in Add a model"));
+  for (const name of ["SmolLM2 135M Instruct", "LFM2 1.2B", "Qwen3 1.7B", "Gemma 3 1B Instruct"]) {
+    check((await form.getByText(name, { exact: false }).count()) === 0, T(`${name} is not offered in Add a model`));
+  }
+  const pinnedApi = await api("/api/v1/catalog");
+  check(pinnedApi.status === 200 && Array.isArray(pinnedApi.json?.data ?? pinnedApi.json), T(`the pinned catalog is still served by the API (${pinnedApi.status})`));
+  check(await waitFor(T("Browse is offered beside the import path"), async () => (await browse.count()) === 1 || "no Browse"), T("Browse is offered beside the import path for a Gateway on this machine"));
+  const placement = await page.evaluate(() => {
+    const field = document.querySelector("#model-path").getBoundingClientRect();
+    const button = [...document.querySelectorAll("section.add-model button")].find((b) => b.getAttribute("aria-label")?.startsWith("Browse for a .gguf"))?.getBoundingClientRect();
+    const importButton = [...document.querySelectorAll("section.add-model button")].find((b) => b.textContent.trim() === "Import")?.getBoundingClientRect();
+    return { right: button && button.left >= field.right - 1 && Math.abs(button.top + button.height / 2 - (field.top + field.height / 2)) < 4, below: importButton && importButton.top >= field.bottom - 1 };
+  });
+  check(placement.right === true, T(`Browse sits to the right of the import field (${JSON.stringify(placement)})`));
+  check(placement.below === true, T("Import stays below the field"));
+  const stack = await page.evaluate(() => {
+    const top = (selector) => document.querySelector(selector)?.getBoundingClientRect().top ?? NaN;
+    return { heading: top("section.add-model .card__title"), alias: top("#model-alias"), link: top("#model-url"), path: top("#model-path"), storage: top("#storage-path") };
+  });
+  check(stack.heading < stack.alias && stack.alias < stack.link && Math.abs(stack.link - stack.path) < 2 && stack.path < stack.storage, T(`heading, alias, then link and import side by side, then storage (${JSON.stringify(stack)})`));
+
+  // Cancel: the field keeps what was typed.
+  await pathField.fill("/keep/this/model.gguf");
+  await answerDialog(app, { canceled: true, filePaths: [] });
+  await browse.click();
+  await sleep(300);
+  check((await pathField.inputValue()) === "/keep/this/model.gguf", T("cancelling the picker leaves the field unchanged"));
+  const [cancelCall] = await dialogCalls(app);
+  check(JSON.stringify(cancelCall?.filters) === JSON.stringify([{ name: "GGUF models", extensions: ["gguf"] }]), T(`the picker filters for .gguf (${JSON.stringify(cancelCall?.filters)})`));
+  check(cancelCall?.properties?.includes("openFile") && !cancelCall?.properties?.includes("openDirectory"), T(`the picker chooses one file (${JSON.stringify(cancelCall?.properties)})`));
+  check(cancelCall?.defaultPath === "/keep/this/model.gguf", T(`the picker starts from the typed path (${cancelCall?.defaultPath})`));
+
+  // A failing picker: nothing changes and nothing breaks.
+  await answerDialog(app, "throw");
+  await browse.click();
+  await sleep(300);
+  check((await pathField.inputValue()) === "/keep/this/model.gguf", T("a picker that fails leaves the field unchanged"));
+  check((await form.locator(".notice--danger").count()) === 0, T("a picker that fails shows no error of its own"));
+  await dialogCalls(app);
+
+  // Select: the absolute path fills the field, then a real import.
+  await answerDialog(app, { canceled: false, filePaths: [picked] });
+  await browse.click();
+  await waitFor(T("the picked file fills the field"), async () => (await pathField.inputValue()) === picked || (await pathField.inputValue()));
+  await dialogCalls(app);
+  await shot(`import-picked-${theme}`);
+
+  // The smallest window: nothing in the card is clipped or scrolls sideways.
+  await resizeMain(app, 960, 640);
+  await waitFor(T("the window shrinks to its minimum"), async () => (await page.evaluate(() => window.innerWidth)) <= 960 || "still wide");
+  const fit = await form.evaluate((el) => {
+    const box = el.getBoundingClientRect();
+    const controls = [...el.querySelectorAll("input, button")].map((c) => c.getBoundingClientRect());
+    return {
+      clipped: controls.some((r) => r.width === 0 || r.right > box.right + 1 || r.left < box.left - 1),
+      overflow: el.scrollWidth > el.clientWidth + 1,
+      path: Math.round(el.querySelector("#model-path").getBoundingClientRect().width),
+      link: Math.round(el.querySelector("#model-url").getBoundingClientRect().width),
+    };
+  });
+  check(!fit.clipped && !fit.overflow, T(`at 960×640 no Add a model control is clipped (${JSON.stringify(fit)})`));
+  check(fit.path >= 180 && fit.link >= 180, T(`at 960×640 the link and import fields keep a usable width (${fit.path}px, ${fit.link}px)`));
+  await shot(`import-picked-${theme}-min`);
+  await resizeMain(app, 1440, 900);
+
+  await page.locator("#model-alias").fill(`e2e-import-${theme}`);
+  await form.getByRole("button", { name: "Import", exact: true }).click();
+  await page.locator("#model-url").waitFor({ state: "detached", timeout: TIMEOUT });
+  const pickedId = await newJob(`picked-${theme}.gguf`);
+  check(await waitFor(T("the picked import finishes"), settledAs(pickedId, "succeeded")), T("the picked file is imported"));
+  const pickedModel = await waitFor(T("the catalog lists the picked file"), async () => (await models()).some((m) => m.alias === `e2e-import-${theme}`) || "not listed")
+    ? (await models()).find((m) => m.alias === `e2e-import-${theme}`)
+    : null;
+  const pickedReal = await realpath(picked);
+  check(pickedModel?.path === pickedReal, T(`it is registered where it lies (${pickedModel?.path})`));
+  check(pickedModel?.sha256 === (await sha256Of(picked)), T("it is hashed in place"));
+  check(await exists(picked), T("the original file is still there"));
+  check(!(await walk(storageBefore ?? HOME).catch(() => [])).some((p) => p.endsWith(`picked-${theme}.gguf`)), T("nothing is copied into the storage location"));
+  check(pickedModel?.alias === `e2e-import-${theme}`, T(`an import started with an alias carries it (${pickedModel?.alias})`));
+  if (pickedId !== null && (await row(pickedId).count())) await dismiss(pickedId).catch(() => {});
+
+  // Typed by hand: the same import, no picker involved, and no alias. The
+  // form opens empty, so the alias just used cannot ride along.
+  await addForm(page, true);
+  check((await page.locator("#model-alias").inputValue()) === "", T("the alias field is empty for the next model"));
+  await pathField.fill(typed);
+  await form.getByRole("button", { name: "Import", exact: true }).click();
+  await page.locator("#model-url").waitFor({ state: "detached", timeout: TIMEOUT });
+  const typedId = await newJob(`typed-${theme}.gguf`);
+  check(await waitFor(T("the typed import finishes"), settledAs(typedId, "succeeded")), T("a typed path is imported"));
+  const typedReal = await realpath(typed);
+  const typedModel = (await models()).find((m) => m.path === typedReal);
+  check(!!typedModel, T("the typed file is registered where it lies"));
+  check(typedModel && (typedModel.alias ?? null) === null, T(`an import started with no alias gets none (${typedModel?.alias})`));
+  check((await dialogCalls(app)).length === 0, T("a typed import never opens the picker"));
+  if (typedId !== null && (await row(typedId).count())) await dismiss(typedId).catch(() => {});
+
+  // An alias that is already taken is refused before any job starts, in the
+  // form, and the form keeps what was typed so it can be corrected.
+  const jobsBefore = (await jobs()).length;
+  await addForm(page, true);
+  await page.locator("#model-alias").fill(`e2e-import-${theme}`);
+  await pathField.fill(notGguf);
+  await form.getByRole("button", { name: "Import", exact: true }).click();
+  check(await waitFor(T("a taken alias is refused in the form"), async () => (await form.locator(".notice--danger").count()) === 1 || "no error"), T("an alias already in use is refused before the import starts"));
+  check((await jobs()).length === jobsBefore, T("and no job is started"));
+  check((await page.locator("#model-alias").inputValue()) === `e2e-import-${theme}`, T("the form keeps the alias so it can be corrected"));
+  await addForm(page, false);
+
+  // Set or change it later: the model's own alias editor renames it.
+  const renamed = `e2e-renamed-${theme}`;
+  await page.locator("tbody tr:not(.pending-row)", { hasText: `e2e-import-${theme}` }).first().click();
+  await page.locator("#alias-edit").waitFor({ timeout: TIMEOUT });
+  await page.locator("#alias-edit").fill(renamed);
+  await page.locator("#alias-edit").press("Enter");
+  check(await waitFor(T("the alias is renamed later"), async () => (await models()).some((m) => m.path === pickedReal && m.alias === renamed) || "not yet"), T("an alias can be changed after the model is added"));
+  // Close the detail the way a fresh visit would: reload the page. (Its card
+  // lengthens the page, and a row then scrolled under the sticky top bar
+  // cannot be clicked.) Dismissed rows are kept in session storage.
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.getByText("Models", { exact: true }).first().waitFor({ timeout: TIMEOUT });
+  check(await waitFor(T("the renamed alias is shown after a reload"), async () => (await page.locator("tbody tr:not(.pending-row)", { hasText: renamed }).count()) === 1 || "not shown"), T("the Models table shows the new alias"));
+
+  // A file named .gguf that is not GGUF: still refused by the Gateway.
+  const countBefore = (await models()).length;
+  await addForm(page, true);
+  await pathField.fill(notGguf);
+  await form.getByRole("button", { name: "Import", exact: true }).click();
+  await page.locator("#model-url").waitFor({ state: "detached", timeout: TIMEOUT });
+  const badId = await newJob(`notes-${theme}.gguf`);
+  check(await waitFor(T("a non-GGUF import fails"), settledAs(badId, "failed")), T("the Gateway refuses a file that is not GGUF, whatever its name"));
+  check((await models()).length === countBefore, T("and nothing is added to the catalog"));
+  await waitFor(T("the failed import row says Failed"), async () => (await pill(badId, "Failed").count()) === 1);
+  await page.screenshot({ path: join(OUT_DIR, `import-refused-${theme}.png`) });
+  await dismiss(badId);
+
+  // A gateway the shell cannot prove is on this machine (a tunnel, say): its
+  // instance marker does not match, so there is no picker, typing still
+  // works, and the note says whose path it is.
+  await page.route("**/api/v1/gateway/storage", async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    const response = await route.fetch();
+    const body = await response.json();
+    if (body.instance) body.instance = { ...body.instance, id: "0".repeat(32) };
+    await route.fulfill({ response, json: body });
+  });
+  await addForm(page, true);
+  await sleep(500);
+  check((await browse.count()) === 0, T("no import Browse for a gateway not proved to be on this machine"));
+  check((await page.locator("section.storage-location").getByRole("button", { name: "Browse" }).count()) === 0, T("nor a storage Browse"));
+  const note = await page.locator("#model-path-help").innerText();
+  check(/gateway's machine \(127\.0\.0\.1:\d+\), not this computer/.test(note), T(`the import note says the path is on the gateway's machine (${note})`));
+  await pathField.fill("/srv/models/remote.gguf");
+  check(await form.getByRole("button", { name: "Import", exact: true }).isEnabled(), T("a path can still be typed and imported"));
+  await shot(`import-remote-${theme}`);
+  await page.unroute("**/api/v1/gateway/storage");
+  await addForm(page, false);
+  // The imported files stay: the catalog now records them where they lie.
+}
+
+/**
+ * Downloads into a directory on a filesystem that really fills up: a 1 MiB
+ * tmpfs, and a 4 MiB file. Nothing about the disk is simulated: the Gateway
+ * reads the real free space and the kernel returns a real ENOSPC.
+ *
+ * - Size known from Content-Length: refused before a byte is written, by name,
+ *   with what is free and what is needed.
+ * - Size unknown (chunked): the transfer runs until the disk is full, the job
+ *   fails (storage_insufficient_space) saying the disk filled up, the partial
+ *   file is kept for a resume, and
+ *   nothing is written anywhere else (no silent fallback to the default).
+ */
+async function diskFullScenario({ page, host, at, hostPort, T, row, pill, startFromPanel, newJob, settledAs, dismiss }) {
+  console.log("  -- a really full disk --");
+  const payload = randomBytes(4 * 1024 * 1024);
+  const saved = await putStorage(DISKFULL_DIR);
+  check(saved.status === 200 && saved.json?.effective === DISKFULL_DIR, T(`the small volume is accepted as the storage location (${saved.status})`));
+  const free = saved.json?.available_bytes;
+  check(typeof free === "number" && free < payload.length, T(`it has less free space than the download needs (${free} < ${payload.length})`));
+  const before = (await walk(HOME)).length;
+
+  // Known size: refused before writing.
+  host.route("/m/full-known.gguf", payload);
+  await startFromPanel({ url: at(hostPort, "/m/full-known.gguf") });
+  const knownId = await newJob("full-known.gguf");
+  check(await waitFor(T("the known-size download fails"), settledAs(knownId, "failed")), T("a download larger than the free space fails"));
+  const knownError = (await job(knownId)).status?.error;
+  check(knownError?.code === "storage_insufficient_space", T(`as storage_insufficient_space (${knownError?.code}: ${knownError?.message})`));
+  check(String(knownError?.message ?? "").includes(DISKFULL_DIR), T("naming the directory"));
+  const knownPartial = join(DISKFULL_DIR, ".lightweight-partial", "full-known.gguf.part");
+  const knownBytes = (await stat(knownPartial).catch(() => null))?.size ?? 0;
+  check(knownBytes === 0, T(`no byte of it was written (${knownBytes})`));
+  await waitFor(T("its row says Failed"), async () => (await pill(knownId, "Failed").count()) === 1);
+  await row(knownId).scrollIntoViewIfNeeded();
+  await page.screenshot({ path: join(OUT_DIR, "storage-full-known-light.png") });
+  await dismiss(knownId);
+
+  // Unknown size: the disk really fills.
+  host.route("/m/full-unknown.gguf", payload, { chunked: true });
+  await startFromPanel({ url: at(hostPort, "/m/full-unknown.gguf") });
+  const unknownId = await newJob("full-unknown.gguf");
+  check(await waitFor(T("the unknown-size download fails"), settledAs(unknownId, "failed"), TIMEOUT * 2), T("a download that fills the disk fails"));
+  const unknownError = (await job(unknownId)).status?.error;
+  // The documented code for both space problems; the message tells them apart.
+  check(unknownError?.code === "storage_insufficient_space", T(`as storage_insufficient_space (${unknownError?.code})`));
+  const said = String(unknownError?.message ?? "");
+  check(said.includes("filled up during the download") && said.includes("partial file was kept"), T(`saying the disk filled up and the partial is kept (${said})`));
+  check(!said.includes("nothing was downloaded"), T("and not that nothing was downloaded"));
+  const partial = join(DISKFULL_DIR, ".lightweight-partial", "full-unknown.gguf.part");
+  const kept = (await stat(partial).catch(() => null))?.size ?? 0;
+  check(kept > 0 && kept < payload.length, T(`the partial file is kept on the full volume for a resume (${kept} bytes)`));
+  check((await walk(HOME)).filter((p) => p.includes("full-")).length === 0, T("nothing fell back to the default location"));
+  check((await walk(HOME)).length >= before, T("the default location is untouched"));
+  await waitFor(T("its row says Failed"), async () => (await pill(unknownId, "Failed").count()) === 1);
+  await row(unknownId).scrollIntoViewIfNeeded();
+  await page.screenshot({ path: join(OUT_DIR, "storage-full-unknown-light.png") });
+  await dismiss(unknownId);
+
+  await rm(join(DISKFULL_DIR, ".lightweight-partial"), { recursive: true, force: true });
+  const reset = await putStorage(null);
+  check(reset.status === 200 && reset.json?.custom === null, T("the default location is restored"));
 }
 
 /** Resize the Gateway's own window (the main window). */

@@ -471,6 +471,53 @@ async fn removing_a_model_retires_its_alias() {
 }
 
 #[tokio::test]
+async fn removing_an_imported_model_never_deletes_the_users_file() {
+    ensure_provider();
+    let f = fixture("remove-imported").await;
+    let path = f.dir.path().join(FAST_FILE);
+    let before = std::fs::read(&path).expect("the fixture");
+
+    // Asked to delete the file, and refused quietly: the file was imported, so
+    // it is the user's. The answer says so, and where the file still is.
+    let (status, body) = f
+        .server
+        .delete(&format!("/api/v1/models/{}?delete_file=true", f.fast))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["removed"], f.fast.as_str());
+    assert_eq!(body["file_deleted"], false);
+    assert_eq!(body["file"], "kept");
+    // Canonical on both sides: macOS reaches its temporary directory through
+    // a symlink, and the catalog may record either spelling.
+    assert_eq!(
+        std::fs::canonicalize(body["path"].as_str().expect("a path")).expect("the reported path"),
+        std::fs::canonicalize(&path).expect("the fixture path")
+    );
+    assert_eq!(std::fs::read(&path).expect("still there"), before);
+
+    // Only that model went: the other one and its file are untouched.
+    let (status, _) = f.server.get(&format!("/api/v1/models/{}", f.coder)).await;
+    assert_eq!(status, 200);
+    assert!(f.dir.path().join(CODER_FILE).is_file());
+}
+
+#[tokio::test]
+async fn a_removal_during_a_load_is_not_reported_as_done() {
+    ensure_provider();
+    let f = fixture("remove-loaded").await;
+    assert_eq!(f.server.load(&f.coder).await["state"], "succeeded");
+    let (status, body) = f
+        .server
+        .delete(&format!("/api/v1/models/{}?delete_file=true", f.coder))
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["code"], "model_in_use");
+    // Still listed, still loaded, file still there.
+    assert_eq!(f.server.row(&f.coder).await["state"], "loaded");
+    assert!(f.dir.path().join(CODER_FILE).is_file());
+}
+
+#[tokio::test]
 async fn a_loaded_model_cannot_be_removed_by_its_alias_either() {
     ensure_provider();
     let f = fixture("in-use").await;

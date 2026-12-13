@@ -1,23 +1,30 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Download, HardDriveDownload, MoreVertical, RefreshCw } from "lucide-react";
+import { Download, FolderOpen, HardDriveDownload, RefreshCw, Settings as SettingsIcon, Trash2 } from "lucide-react";
 
 import { api, ApiError, followJob } from "../api/client";
 import { bytes, contextLength, parameters } from "../api/format";
-import type { CatalogRow, Estimate, ModelDetail, PinnedModel } from "../api/types";
+import type { CatalogRow, Estimate, ModelDetail } from "../api/types";
 import { wasRead } from "../api/types";
 import { Card } from "../components/Card";
 import { Empty, ErrorState, Loading, Pill, Row } from "../components/Bits";
 import { TopBar } from "../components/Shell";
 import { usePoll } from "../hooks/usePoll";
 import { DownloadRow } from "./downloads/DownloadRow";
+import { StorageLocation } from "./downloads/StorageLocation";
+import { desktopShell, useSameMachine } from "./downloads/desktopShell";
+import { fileBrowseOffered, importPathNote } from "./downloads/storageModel";
 import {
-  activePinned,
   awaitingCatalog,
   isInstallJob,
   isRunning,
   pendingRows,
+  removedSince,
+  unlistedResults,
   type PendingRow,
 } from "./downloads/downloadModel";
+import { DeleteModelDialog } from "./models/DeleteModelDialog";
+import { RowActions } from "./models/RowActions";
+import { displayName, removalOutcome } from "./models/removal";
 
 /** Where dismissed download outcomes are remembered for this window. */
 const DISMISSED_KEY = "hermes.models.dismissed-jobs";
@@ -47,19 +54,54 @@ export function Models() {
     [models.data],
   );
   const jobList = jobs.data ?? [];
+  // Finished jobs whose model this window has seen in the list.
+  const arrived = useRef(new Set<number>());
   for (const job of jobList) {
     if (isInstallJob(job) && isRunning(job)) seen.current.add(job.id);
+    if (isInstallJob(job) && job.status.state === "succeeded" && job.status.model && installed.has(job.status.model)) {
+      arrived.current.add(job.id);
+    }
   }
+  // Finished jobs whose model was removed since (here, by another client or
+  // with the CLI): never shown again as "Adding to your models".
+  const [gone, setGone] = useState<Set<number>>(() => new Set());
   const pending = pendingRows(jobList, {
     installed,
     seen: seen.current,
     dismissed,
     cancelling,
     now: Date.now(),
+    gone,
   });
-  const downloadingPinned = activePinned(jobList);
   const anyRunning = jobList.some((job) => isInstallJob(job) && isRunning(job));
-  const catching = awaitingCatalog(jobList, installed);
+  const catching = awaitingCatalog(jobList, installed, gone);
+  // A finished job's model missing from the list is either still arriving or
+  // already removed. It was removed when this window has seen it listed, or
+  // when the job had already finished before this window saw it run (after a
+  // reload, say) and a listing asked for now still lacks it: the gateway
+  // records the model before it reports the job done. A download watched to
+  // its end here keeps "Adding" until the list holds it, as before.
+  const unlistedKey = JSON.stringify(
+    unlistedResults(jobList, installed, gone).filter(
+      (entry) => arrived.current.has(entry.job) || !seen.current.has(entry.job),
+    ),
+  );
+  useEffect(() => {
+    const waiting = JSON.parse(unlistedKey) as { job: number; model: string }[];
+    if (waiting.length === 0) return;
+    let live = true;
+    void api
+      .models()
+      .then((rows) => {
+        if (!live) return;
+        const removedJobs = removedSince(waiting, new Set(rows.map((row) => row.id)));
+        if (removedJobs.length > 0) setGone((current) => new Set([...current, ...removedJobs]));
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [unlistedKey]);
   useEffect(() => setWatching(anyRunning || catching), [anyRunning, catching]);
   // A finished download is reconciled with the catalog: the listing is asked
   // again until it holds the new model, and the pending row then gives way to
@@ -86,6 +128,17 @@ export function Models() {
   // "Reduce the context to N tokens" and "Quantize the KV cache" attached.
   const [failure, setFailure] = useState<ApiError | null>(null);
   const [adding, setAdding] = useState(false);
+
+  // Removing a model: which one the confirmation is open for (with the button
+  // that opened it, to give focus back), the request in flight, and its
+  // failure. The outcome of the last removal is said once, above the table.
+  const [removing, setRemoving] = useState<{ model: CatalogRow; trigger: HTMLElement | null } | null>(null);
+  const [removeWorking, setRemoveWorking] = useState(false);
+  const [removeError, setRemoveError] = useState<ApiError | null>(null);
+  const [removed, setRemoved] = useState<string | null>(null);
+  const removedNotice = useRef<HTMLDivElement>(null);
+  // "Model settings" opens the detail card and moves focus there.
+  const [focusDetail, setFocusDetail] = useState(false);
 
   // The list is polled; the detail is fetched only for the row in hand. That
   // split is the whole reason the detail endpoint exists — it opens the GGUF,
@@ -175,6 +228,72 @@ export function Models() {
     [dismissJob, refreshJobs],
   );
 
+  /** The live row for the model the dialog is about, or its snapshot. */
+  const removingRow = removing
+    ? (models.data?.find((model) => model.id === removing.model.id) ?? removing.model)
+    : null;
+
+  function openSettings(id: string) {
+    setSelected(id);
+    setFocusDetail(true);
+  }
+
+  useEffect(() => {
+    if (!focusDetail || !selected) return;
+    const card = document.querySelector<HTMLElement>("section.model-details");
+    if (!card) return;
+    // Focusable from script only, so Tab order is unchanged.
+    card.setAttribute("tabindex", "-1");
+    card.scrollIntoView({ block: "start" });
+    card.focus({ preventScroll: true });
+    setFocusDetail(false);
+  }, [focusDetail, selected]);
+
+  function closeRemoval() {
+    const trigger = removing?.trigger;
+    setRemoving(null);
+    setRemoveError(null);
+    if (trigger?.isConnected) trigger.focus();
+  }
+
+  async function confirmRemoval(deleteFile: boolean) {
+    if (!removingRow) return;
+    const model = removingRow;
+    setRemoveWorking(true);
+    setRemoveError(null);
+    try {
+      const report = await api.removeModel(model.id, deleteFile);
+      if (selected === model.id) setSelected(null);
+      setRemoving(null);
+      setRemoved(removalOutcome(model, report));
+    } catch (cause) {
+      const error =
+        cause instanceof ApiError
+          ? cause
+          : new ApiError(0, "unexpected", cause instanceof Error ? cause.message : String(cause), []);
+      // What is really there decides what is said: a request whose answer was
+      // lost may still have removed the model, and the dialog must not then
+      // claim that nothing happened.
+      const listed = await api.models().catch(() => null);
+      if (listed && !listed.some((row) => row.id === model.id)) {
+        if (selected === model.id) setSelected(null);
+        setRemoving(null);
+        setRemoved(
+          `“${displayName(model)}” is no longer in your models, but the answer to the request was lost (${error.message}). Check whether its file is still at ${model.path}.`,
+        );
+      } else {
+        setRemoveError(error);
+      }
+    } finally {
+      setRemoveWorking(false);
+      models.refresh();
+    }
+  }
+
+  useEffect(() => {
+    if (removed) removedNotice.current?.focus();
+  }, [removed]);
+
   async function act(work: () => Promise<unknown>) {
     setBusy(true);
     setFailure(null);
@@ -226,6 +345,24 @@ export function Models() {
       />
 
       <div className="page">
+        {removed && (
+          <div
+            ref={removedNotice}
+            tabIndex={-1}
+            className="notice notice--info removed-notice"
+            role="status"
+          >
+            <span style={{ flex: 1 }}>{removed}</span>
+            <button
+              type="button"
+              className="btn btn--ghost removed-notice__close"
+              aria-label="Dismiss this message"
+              onClick={() => setRemoved(null)}
+            >
+              ×
+            </button>
+          </div>
+        )}
         {failure && (
           <div className="notice notice--danger">
             <ErrorState error={failure} />
@@ -233,7 +370,6 @@ export function Models() {
         )}
         {adding && (
           <AddModel
-            downloading={downloadingPinned}
             onDone={() => {
               setAdding(false);
               models.refresh();
@@ -250,7 +386,7 @@ export function Models() {
           ) : (models.data?.length ?? 0) === 0 && pending.length === 0 ? (
             <Empty
               title="No models installed"
-              hint="Add one from the pinned list, paste a direct .gguf link, or import a file already on this machine."
+              hint="Paste a direct .gguf link, or import a file already on this machine."
             />
           ) : (
             <div className="scroll-x table-fit">
@@ -287,6 +423,12 @@ export function Models() {
                           current === model.id ? null : model.id,
                         )
                       }
+                      onSettings={() => openSettings(model.id)}
+                      onDelete={(trigger) => {
+                        setRemoveError(null);
+                        setRemoved(null);
+                        setRemoving({ model, trigger });
+                      }}
                     />
                   ))}
                 </tbody>
@@ -297,6 +439,7 @@ export function Models() {
 
         {selected && (
           <Card
+            className="model-details"
             title="Model details"
             action={
               detail?.state === "loaded" ? (
@@ -379,6 +522,23 @@ export function Models() {
           </Card>
         )}
       </div>
+
+      {removingRow && (
+        <DeleteModelDialog
+          model={removingRow}
+          jobs={jobList}
+          working={removeWorking}
+          error={removeError}
+          onCancel={closeRemoval}
+          onConfirm={(deleteFile) => void confirmRemoval(deleteFile)}
+          onOpenSettings={() => {
+            const id = removingRow.id;
+            setRemoving(null);
+            setRemoveError(null);
+            openSettings(id);
+          }}
+        />
+      )}
     </>
   );
 }
@@ -387,10 +547,14 @@ function ModelRow({
   model,
   selected,
   onSelect,
+  onSettings,
+  onDelete,
 }: {
   model: CatalogRow;
   selected: boolean;
   onSelect: () => void;
+  onSettings: () => void;
+  onDelete: (trigger: HTMLElement | null) => void;
 }) {
   return (
     <tr
@@ -425,8 +589,23 @@ function ModelRow({
           <Pill tone="neutral">Available</Pill>
         )}
       </td>
-      <td style={{ width: 40 }}>
-        <MoreVertical size={16} color="var(--text-faint)" />
+      <td className="row-actions" onClick={(event) => event.stopPropagation()}>
+        <RowActions
+          label={`Actions for ${displayName(model)}`}
+          actions={[
+            {
+              label: "Model settings",
+              icon: <SettingsIcon size={16} />,
+              onSelect: () => onSettings(),
+            },
+            {
+              label: "Delete model",
+              icon: <Trash2 size={16} />,
+              danger: true,
+              onSelect: (trigger) => onDelete(trigger),
+            },
+          ]}
+        />
       </td>
     </tr>
   );
@@ -964,16 +1143,14 @@ function AliasEditor({
   );
 }
 
-/** Adding a model: the pinned list, a direct link, or a file already here. */
-function AddModel({
-  onDone,
-  downloading,
-}: {
-  onDone: () => void;
-  /** Pinned ids already downloading, so none is offered twice. */
-  downloading: ReadonlySet<string>;
-}) {
-  const pinned = usePoll<PinnedModel[]>(api.catalog, 0);
+/**
+ * Adding a model: a direct link, or a file already on the gateway's machine.
+ *
+ * The pinned catalog is not offered here any more; it is still served by the
+ * gateway and downloadable through the API and the CLI, and a pinned download
+ * already in the models table keeps its progress and Retry.
+ */
+function AddModel({ onDone }: { onDone: () => void }) {
   const [url, setUrl] = useState("");
   const [sha256, setSha256] = useState("");
   const [path, setPath] = useState("");
@@ -984,6 +1161,45 @@ function AddModel({
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
   const [started, setStarted] = useState<string | null>(null);
+
+  // The native file picker browses this computer, so it is offered only when
+  // the shell has proved this computer is the gateway's (the same per-start
+  // marker the storage location uses). Anywhere else the path is typed.
+  const [instance, setInstance] = useState<{ id: string; marker: string } | null>(null);
+  useEffect(() => {
+    let live = true;
+    api
+      .storage()
+      .then((storage) => live && setInstance(storage.instance ?? null))
+      .catch(() => live && setInstance(null));
+    return () => {
+      live = false;
+    };
+  }, []);
+  const sameMachine = useSameMachine(instance);
+  const bridge = desktopShell();
+  const offerFileBrowse = fileBrowseOffered({
+    shellPresent: bridge?.present === true,
+    canPickFile: typeof bridge?.pickModelFile === "function",
+    sameMachine,
+  });
+  const pathNote = importPathNote({
+    browseOffered: offerFileBrowse,
+    shellPresent: bridge?.present === true,
+    hostname: window.location.hostname,
+    host: window.location.host,
+  });
+
+  async function browseForFile() {
+    const pick = desktopShell()?.pickModelFile;
+    if (!pick) return;
+    // Cancelling, or a picker that fails, leaves the field as it was.
+    const chosen = await pick(path.trim() || undefined).catch(() => null);
+    if (typeof chosen === "string" && chosen !== "") {
+      setPath(chosen);
+      setFailure(null);
+    }
+  }
 
   async function start(work: () => Promise<{ job: number }>, what: string) {
     setBusy(true);
@@ -1001,161 +1217,141 @@ function AddModel({
   }
 
   return (
-    <Card title="Add a model">
-      {failure && <div className="notice notice--danger">{failure}</div>}
-      {started && <div className="notice notice--info">{started}</div>}
+    <Card className="add-model" title="Add a model">
+      {failure && (
+        <div className="notice notice--danger" role="alert">
+          {failure}
+        </div>
+      )}
+      {started && (
+        <div className="notice notice--info" role="status">
+          {started}
+        </div>
+      )}
 
-      <div className="field" style={{ marginBottom: 18, maxWidth: 420 }}>
+      <div className="field add-model__alias">
         <label className="field__label" htmlFor="model-alias">
           Alias (optional)
         </label>
         <input
           id="model-alias"
-          className="input"
+          className="input add-model__input"
           placeholder="e.g. Coder"
           maxLength={64}
           value={alias}
           onChange={(event) => setAlias(event.target.value)}
           aria-describedby="model-alias-help"
         />
-        <div id="model-alias-help" className="card__note" style={{ marginTop: 6 }}>
+        <div id="model-alias-help" className="card__note add-model__alias-help">
           The short model name exposed to Lightagent and API clients. Applies to
           whichever model you add next; you can set or change it later.
         </div>
       </div>
 
-      <div style={{ marginBottom: 18 }}>
-        <div className="card__note" style={{ marginBottom: 8 }}>
-          Pinned models — each one is downloaded and checked against a recorded
-          digest.
-        </div>
-        <div className="scroll-x">
-          <table className="table">
-            <tbody>
-              {pinned.data?.map((model) => (
-                <tr key={model.id}>
-                  <td>
-                    <div style={{ fontWeight: 600 }}>{model.name}</div>
-                    <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                      {model.summary}
-                    </div>
-                  </td>
-                  <td className="tnum">{model.parameters}</td>
-                  <td>{model.quantization}</td>
-                  <td className="tnum">{bytes(model.size)}</td>
-                  <td style={{ textAlign: "right" }}>
-                    {model.installed ? (
-                      <Pill tone="ok">Installed</Pill>
-                    ) : downloading.has(model.id) ? (
-                      <Pill tone="accent" dot>
-                        Downloading
-                      </Pill>
-                    ) : (
-                      <button
-                        type="button"
-                        className="btn"
-                        disabled={busy}
-                        onClick={() =>
-                          void start(
-                            () =>
-                              api.downloadModel({ id: model.id, alias: chosenAlias }),
-                            "Download",
-                          )
-                        }
-                      >
-                        <Download size={15} />
-                        Download
-                      </button>
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <div
-        className="grid"
-        style={{ gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))" }}
-      >
-        <div>
+      <div className="add-model__sources">
+        <div className="add-model__source">
           <div className="field">
             <label className="field__label" htmlFor="model-url">
               Direct .gguf link
             </label>
             <input
               id="model-url"
-              className="input"
+              className="input add-model__input"
               placeholder="https://…/model.gguf"
+              spellCheck={false}
+              autoComplete="off"
               value={url}
               onChange={(event) => setUrl(event.target.value)}
             />
           </div>
-          <div className="field" style={{ marginTop: 10 }}>
+          <div className="field">
             <label className="field__label" htmlFor="model-sha">
               Expected sha256 (optional)
             </label>
             <input
               id="model-sha"
-              className="input"
+              className="input add-model__input"
               placeholder="Leave empty if the host publishes one"
+              spellCheck={false}
+              autoComplete="off"
               value={sha256}
               onChange={(event) => setSha256(event.target.value)}
             />
           </div>
-          <button
-            type="button"
-            className="btn btn--primary"
-            style={{ marginTop: 10 }}
-            disabled={busy || url.trim() === ""}
-            onClick={() =>
-              void start(
-                () =>
-                  api.downloadModel({
-                    url,
-                    ...(sha256.trim() ? { sha256: sha256.trim() } : {}),
-                    alias: chosenAlias,
-                  }),
-                "Download",
-              )
-            }
-          >
-            Download from link
-          </button>
+          <div>
+            <button
+              type="button"
+              className="btn btn--primary"
+              disabled={busy || url.trim() === ""}
+              onClick={() =>
+                void start(
+                  () =>
+                    api.downloadModel({
+                      url,
+                      ...(sha256.trim() ? { sha256: sha256.trim() } : {}),
+                      alias: chosenAlias,
+                    }),
+                  "Download",
+                )
+              }
+            >
+              Download from link
+            </button>
+          </div>
         </div>
 
-        <div>
+        <div className="add-model__source">
           <div className="field">
             <label className="field__label" htmlFor="model-path">
               Import a file already on this machine
             </label>
-            <input
-              id="model-path"
-              className="input"
-              placeholder="/path/to/model.gguf"
-              value={path}
-              onChange={(event) => setPath(event.target.value)}
-            />
+            <div className="add-model__row">
+              <input
+                id="model-path"
+                className="input add-model__input add-model__path"
+                placeholder="/path/to/model.gguf"
+                spellCheck={false}
+                autoComplete="off"
+                value={path}
+                aria-describedby="model-path-help"
+                onChange={(event) => setPath(event.target.value)}
+              />
+              {offerFileBrowse && (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={busy}
+                  aria-label="Browse for a .gguf file on this machine"
+                  onClick={() => void browseForFile()}
+                >
+                  <FolderOpen size={15} />
+                  Browse
+                </button>
+              )}
+            </div>
           </div>
-          <button
-            type="button"
-            className="btn"
-            style={{ marginTop: 10 }}
-            disabled={busy || path.trim() === ""}
-            onClick={() =>
-              void start(() => api.importModel(path, chosenAlias), "Import")
-            }
-          >
-            <HardDriveDownload size={15} />
-            Import
-          </button>
-          <div className="card__note" style={{ marginTop: 8 }}>
+          <div>
+            <button
+              type="button"
+              className="btn"
+              disabled={busy || path.trim() === ""}
+              onClick={() =>
+                void start(() => api.importModel(path, chosenAlias), "Import")
+              }
+            >
+              <HardDriveDownload size={15} />
+              Import
+            </button>
+          </div>
+          <div id="model-path-help" className="card__note">
             The file is registered where it lies and hashed in place; it is not
             copied.
+            {pathNote && <> {pathNote}</>}
           </div>
         </div>
       </div>
+
+      <StorageLocation />
     </Card>
   );
 }

@@ -1343,6 +1343,7 @@ dependencies = [
  "lightweight-download",
  "lightweight-gguf",
  "lightweight-observability",
+ "lightweight-system-info",
  "reqwest",
  "serde",
  "serde_json",

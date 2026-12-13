@@ -5,7 +5,10 @@
 # throwaway certificate authority for this run, and runs
 # `e2e/desktop-real-downloads.mjs`: the Electron app starts its own Gateway,
 # downloads are started from the Models page, and the Gateway's real downloader
-# fetches the GGUF over HTTPS from a host the test controls.
+# fetches the GGUF over HTTPS from a host the test controls. Each theme pass
+# also chooses a model storage location with the Models page's own control and
+# follows a download into it, and the app is relaunched to prove the setting
+# persists.
 #
 # TLS verification is not relaxed anywhere. The Gateway is pointed at this
 # run's CA with SSL_CERT_FILE, which its TLS stack (rustls-native-certs) reads
@@ -37,8 +40,14 @@ if ! command -v cargo >/dev/null 2>&1 && [ -f "${HOME:-}/.cargo/env" ]; then
 fi
 
 WORK="$(mktemp -d)"
-# Everything the run downloads lives under $WORK, so this is the cleanup.
-trap 'rm -rf "$WORK"' EXIT
+# Everything the run downloads lives under $WORK, so this is the cleanup. A
+# disk-full volume mounted below (CI only) is unmounted first.
+FULL_MOUNT=""
+cleanup() {
+  if [ -n "$FULL_MOUNT" ]; then sudo -n umount "$FULL_MOUNT" || true; fi
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
 
 echo "== build =="
 cargo build -p lightweight-cli --bin hermes
@@ -111,7 +120,28 @@ export HERMES_BIN="$PWD/target/debug/hermes"
 export HERMES_WEB_ROOT="$PWD/frontend/dist"
 export SSL_CERT_FILE="$CERT_DIR/ca.pem"
 mkdir -p "$HERMES_GATEWAY_HOME"
+# The model storage locations the test chooses: outside the app's data
+# directory, as a mounted drive would be, and under $WORK so they are cleaned up.
+STORAGE_ROOT="$WORK/storage"
+mkdir -p "$STORAGE_ROOT"
+
+# A really full disk, on request (REAL_DISK_FULL=1, as CI sets it): a 1 MiB
+# tmpfs owned by this user, so a download into it meets a real ENOSPC. Needs
+# passwordless sudo for the mount only; without it the step is skipped and the
+# test says so.
+DISKFULL_DIR=""
+if [ "${REAL_DISK_FULL:-0}" = "1" ]; then
+  if sudo -n true 2>/dev/null; then
+    FULL_MOUNT="$WORK/full"
+    mkdir -p "$FULL_MOUNT"
+    sudo -n mount -t tmpfs -o "size=1m,mode=0755,uid=$(id -u),gid=$(id -g)" lw-disk-full "$FULL_MOUNT"
+    DISKFULL_DIR="$FULL_MOUNT"
+    df -B1 "$FULL_MOUNT"
+  else
+    echo "REAL_DISK_FULL=1 but sudo needs a password: the disk-full step will not run" >&2
+  fi
+fi
 
 ELECTRON_BIN="$ELECTRON_BIN" APP_DIR="$PWD/apps/desktop" GATEWAY_PORT="$GATEWAY_PORT" \
   OUT_DIR="$OUT_DIR" CERT_DIR="$CERT_DIR" FIXTURE="$WORK/fixture.gguf" \
-  node e2e/desktop-real-downloads.mjs
+  STORAGE_ROOT="$STORAGE_ROOT" DISKFULL_DIR="$DISKFULL_DIR" node e2e/desktop-real-downloads.mjs

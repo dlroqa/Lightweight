@@ -911,15 +911,22 @@ fn build_manager(
 ) -> Result<Arc<ModelManager>, String> {
     let store = CatalogStore::open(paths.catalog_file()).map_err(describe)?;
     let installer = Installer::new(paths.models_dir(), paths.downloads_dir()).map_err(describe)?;
-    Ok(Arc::new(ModelManager::new(
-        store,
-        installer,
-        RuntimeDefaults {
-            kv_type,
-            threads,
-            concurrency,
-        },
-    )))
+    Ok(Arc::new(
+        ModelManager::new(
+            store,
+            installer,
+            RuntimeDefaults {
+                kv_type,
+                threads,
+                concurrency,
+            },
+        )
+        // Read at the start of each download, so an installation that never
+        // sets it keeps the default directories exactly as before.
+        .with_storage(lightweight_store::StorageConfigStore::new(
+            paths.storage_config_file(),
+        )),
+    ))
 }
 
 /// Render an error with its remedies, the way every command reports one.

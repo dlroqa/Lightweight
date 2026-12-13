@@ -177,6 +177,7 @@ const CONTROL_READS: &[&str] = &[
     "/api/v1/conversations",
     "/api/v1/gateway/keys",
     "/api/v1/gateway/config",
+    "/api/v1/gateway/storage",
     "/api/v1/gateway",
     "/api/v1/models",
     "/api/v1/settings",
@@ -451,6 +452,12 @@ fn machine_only_writes() -> Vec<(reqwest::Method, &'static str, Option<serde_jso
             "/api/v1/gateway/config",
             Some(json!({"hosts": ["0.0.0.0"]})),
         ),
+        // Where future downloads are written: a directory on this machine.
+        (
+            reqwest::Method::PUT,
+            "/api/v1/gateway/storage",
+            Some(json!({"path": "/mnt/model-storage"})),
+        ),
     ]
 }
 
@@ -558,6 +565,29 @@ async fn no_relayed_shape_reaches_the_control_surface_without_a_key() {
     }
 }
 
+/// Deleting a model, and its downloaded file, is a keyed control like loading
+/// one. Through a proxy, no shape of relayed request may do it without a key:
+/// the refusal must come before the catalog is even consulted.
+#[tokio::test]
+async fn no_relayed_shape_deletes_a_model_without_a_key() {
+    ensure_provider();
+    let server = Server::start(IpAddr::V4(Ipv4Addr::LOCALHOST), true).await;
+    for shape in relayed_shapes() {
+        for path in [
+            "/api/v1/models/some-model?delete_file=true",
+            "/api/v1/models/some-model",
+        ] {
+            assert_eq!(
+                server
+                    .send(reqwest::Method::DELETE, path, &shape, None)
+                    .await,
+                401,
+                "DELETE {path} with {shape:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_direct_local_caller_keeps_machine_only_controls() {
     ensure_provider();
@@ -647,4 +677,52 @@ async fn a_dual_stack_listener_treats_its_connector_as_the_proxy() {
             .await,
         401
     );
+}
+
+/// The storage report says who may change the location, by the same decision
+/// that enforces it: a relayed caller with a valid key is told it cannot, and a
+/// direct local caller is told it can and does.
+#[tokio::test]
+async fn the_storage_location_is_changed_only_from_this_machine() {
+    ensure_provider();
+    let (server, ordinary) = Server::start_with_store(IpAddr::V4(Ipv4Addr::LOCALHOST), true).await;
+    let storage = |headers: Vec<(&'static str, String)>| {
+        let mut builder = server
+            .client
+            .get(format!("{}/api/v1/gateway/storage", server.base));
+        for (name, value) in headers {
+            builder = builder.header(name, value);
+        }
+        async move {
+            let response = builder.send().await.expect("request");
+            assert_eq!(response.status().as_u16(), 200);
+            response.json::<serde_json::Value>().await.expect("json")
+        }
+    };
+
+    for shape in relayed_shapes() {
+        let mut headers: Vec<(&'static str, String)> =
+            shape.iter().map(|(n, v)| (*n, (*v).to_owned())).collect();
+        headers.push(("authorization", ordinary.clone()));
+        let report = storage(headers).await;
+        assert_eq!(
+            report["can_change"], false,
+            "a relayed caller is told it cannot change the location ({shape:?})"
+        );
+    }
+
+    let local = storage(vec![]).await;
+    assert_eq!(local["can_change"], true, "a direct local caller can");
+    let dir = std::env::temp_dir().join(format!("lw-proxy-storage-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create the chosen directory");
+    let status = server
+        .send(
+            reqwest::Method::PUT,
+            "/api/v1/gateway/storage",
+            &[],
+            Some(json!({"path": dir.to_string_lossy()})),
+        )
+        .await;
+    assert_eq!(status, 200, "a direct local caller saves the location");
+    let _ = std::fs::remove_dir_all(&dir);
 }

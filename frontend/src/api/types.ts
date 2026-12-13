@@ -295,6 +295,30 @@ export interface GatewayBindConfig {
   matches_running: boolean;
 }
 
+/**
+ * `GET /api/v1/gateway/storage`: where downloaded models are saved.
+ *
+ * Every path is on the gateway's machine, which need not be the machine the
+ * panel is open on.
+ */
+export interface StorageLocation {
+  /** The directory the next download is saved in. */
+  effective: string;
+  /** The built-in location, used until an operator chooses another. */
+  default: string;
+  /** The operator's choice; `null` means the default applies. */
+  custom: string | null;
+  /** Where a download's partial file lives until it has been verified. */
+  staging: string;
+  state: "ok" | "unavailable" | "unreadable";
+  problem: { code: string; message: string } | null;
+  available_bytes: number | null;
+  /** False when this caller is not on the gateway's machine. */
+  can_change: boolean;
+  /** What the desktop shell checks to know it shares the gateway's machine. */
+  instance: { id: string; marker: string } | null;
+}
+
 /** A row of `GET /api/v1/models`. */
 export interface CatalogRow {
   id: string;
@@ -319,6 +343,27 @@ export interface CatalogRow {
   state: "loaded" | "available" | "missing";
   verified: boolean;
   integrity_label: string;
+  /**
+   * Where the model came from. A downloaded model (`link`, `manifest`) has a
+   * file this program wrote and may delete; an imported one (`import`) is the
+   * user's own file and is never deleted. Optional: a gateway older than this
+   * field is treated as if every model were imported, which is the safe side.
+   */
+  source?: ModelSource;
+}
+
+export type ModelSource =
+  | { kind: "import"; original_path: string }
+  | { kind: "manifest"; manifest_id: string; url: string }
+  | { kind: "link"; url: string };
+
+/** `DELETE /api/v1/models/{id}`: what was removed and what became of its file. */
+export interface RemovalReport {
+  removed: string;
+  file_deleted: boolean;
+  /** Absent from a gateway older than this field. */
+  file?: "deleted" | "kept" | "already_missing";
+  path?: string;
 }
 
 export interface HeaderDetail {

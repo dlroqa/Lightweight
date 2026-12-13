@@ -131,8 +131,13 @@ pub async fn add(
         }
     });
 
+    // The same location the gateway would use, from the same setting; an
+    // unusable chosen directory is an error here too, never a fallback.
+    let storage = lightweight_store::StorageConfigStore::new(paths.storage_config_file());
+    let destination = lightweight_gateway::manager::resolve_destination(&installer, Some(&storage))
+        .map_err(crate::serve::describe)?;
     let model = installer
-        .add(store, request, &tx, &cancel)
+        .add_into(store, request, &destination, &tx, &cancel)
         .await
         .map_err(crate::serve::describe)?;
     drop(tx);

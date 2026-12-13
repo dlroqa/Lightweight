@@ -28,6 +28,7 @@ import {
   nativeImage,
   shell,
   type NativeImage,
+  type OpenDialogOptions,
 } from "electron";
 
 import {
@@ -36,6 +37,13 @@ import {
   resolveBinary,
   type GatewayState,
 } from "./gateway.ts";
+import {
+  MODEL_FILE_FILTERS,
+  pickedDirectory,
+  pickedModelFile,
+  pickerDefaultPath,
+  sameMachine,
+} from "./storage.ts";
 import {
   ROUTER_DEFAULT_PORT,
   RouterSupervisor,
@@ -584,6 +592,51 @@ async function start(): Promise<void> {
 // The panel asks for this once, to show what it is attached to.
 ipcMain.handle("gateway:current", () => supervisor.current());
 ipcMain.handle("gateway:restart", () => supervisor.restart());
+
+// The Models page's storage location control. The picker is offered by the
+// panel only after `storage:same-machine` has said yes, so it browses the
+// machine the gateway saves on; the gateway validates whatever comes back.
+ipcMain.handle("storage:same-machine", (_event, instance: unknown) => sameMachine(instance));
+ipcMain.handle("storage:pick-directory", async (event, defaultPath: unknown) => {
+  const owner = BrowserWindow.fromWebContents(event.sender) ?? BrowserWindow.getFocusedWindow();
+  const options: OpenDialogOptions = {
+    title: "Choose the model storage location",
+    buttonLabel: "Choose",
+    properties: ["openDirectory", "createDirectory", "dontAddToRecent"],
+    ...(typeof defaultPath === "string" && defaultPath !== "" ? { defaultPath } : {}),
+  };
+  const result = owner
+    ? await dialog.showOpenDialog(owner, options)
+    : await dialog.showOpenDialog(options);
+  return pickedDirectory(result);
+});
+
+// The Models page's import path. Offered under the same same-machine proof as
+// the directory picker. The shell returns a path and nothing else: it does not
+// open, read or stat the file, so the renderer gains no filesystem access the
+// dialog did not already give the user. The gateway validates the file on
+// import (it must exist and be GGUF by its header); a typed path takes the
+// same route.
+ipcMain.handle("models:pick-file", async (event, defaultPath: unknown) => {
+  const owner = BrowserWindow.fromWebContents(event.sender) ?? BrowserWindow.getFocusedWindow();
+  const start = pickerDefaultPath(defaultPath);
+  const options: OpenDialogOptions = {
+    title: "Choose a .gguf model file",
+    buttonLabel: "Choose",
+    properties: ["openFile", "dontAddToRecent"],
+    filters: MODEL_FILE_FILTERS,
+    ...(start ? { defaultPath: start } : {}),
+  };
+  try {
+    const result = owner
+      ? await dialog.showOpenDialog(owner, options)
+      : await dialog.showOpenDialog(options);
+    return pickedModelFile(result);
+  } catch (error) {
+    console.error(`[lightweight] the model file picker failed: ${String(error)}`);
+    return null;
+  }
+});
 
 // Refuse before anything else, including before the app is ready.
 //

@@ -311,8 +311,22 @@ fn disk_report(state: &GatewayState) -> Probed<DiskReport> {
         };
     };
 
-    let downloads = paths.downloads_dir();
-    let models = paths.models_dir();
+    // The directory downloads actually go to: the operator's choice when one
+    // is set, so the dashboard measures the disk that will fill.
+    let models = crate::storage::effective_models_dir(paths);
+    let downloads = if models == paths.models_dir() {
+        paths.downloads_dir()
+    } else {
+        // Partial files sit inside the chosen directory, on the same disk;
+        // before the first download has made the staging directory, the
+        // directory itself is the one to measure.
+        let staging = models.join(lightweight_catalog::storage::STAGING_DIR_NAME);
+        if staging.is_dir() {
+            staging
+        } else {
+            models.clone()
+        }
+    };
     Probed::Read {
         reading: DiskReport {
             same_filesystem: same_filesystem(&downloads, &models),

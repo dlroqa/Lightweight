@@ -21,7 +21,9 @@ mod redact;
 mod tls;
 
 pub use error::DownloadError;
-pub use fetch::{Fetch, Fetched, ProgressSink, fetch, hash_file, partial_path};
+pub use fetch::{
+    Fetch, Fetched, ProgressSink, SpaceGuard, fetch, fetch_checked, hash_file, partial_path,
+};
 pub use redact::{describe_request_error, redact_url};
 pub use tls::ensure_provider;
 

@@ -162,6 +162,86 @@ async function main() {
       await page.screenshot({ path: `${OUT_DIR}/models-downloads-failure-${theme}.png`, fullPage: true }).catch(() => {});
     }
     if (errors.length) failures.push(`downloads (${theme}): uncaught page error — ${errors[0]}`);
+
+    // The model storage location, as a plain browser sees it: there is no
+    // desktop shell to prove it shares the gateway's machine, so Browse is not
+    // offered and the path is described as the gateway's.
+    console.log(`  -- model storage location (${theme}) --`);
+    const storagePage = await themed.newPage();
+    const storageErrors = [];
+    storagePage.on("pageerror", (err) => storageErrors.push(String(err)));
+    const fail = (message) => {
+      console.log(`  [FAIL] ${message}`);
+      failures.push(`storage (${theme}): ${message}`);
+    };
+    try {
+      const report = storagePage.waitForResponse((r) => r.url() === `${BASE}/api/v1/gateway/storage`, { timeout: SETTLE_MS });
+      await storagePage.goto(`${BASE}/#/models`, { waitUntil: "domcontentloaded" });
+      await storagePage.getByRole("button", { name: "Add model" }).click();
+      const response = await report;
+      if (response.status() !== 200) fail(`GET /api/v1/gateway/storage returned HTTP ${response.status()}`);
+      const body = await response.json();
+      const section = storagePage.locator("section.storage-location");
+      await section.waitFor({ timeout: SETTLE_MS });
+      await storagePage.locator("#storage-path").waitFor({ timeout: SETTLE_MS });
+      await storagePage.waitForFunction(() => document.querySelector("#storage-path")?.value !== "", null, { timeout: SETTLE_MS }).catch(() => {});
+      const shown = await storagePage.locator("#storage-path").inputValue();
+      if (shown !== (body.custom ?? body.effective)) fail(`the field shows “${shown}”, the gateway reports “${body.custom ?? body.effective}”`);
+      if ((await storagePage.getByText("Model storage location", { exact: true }).count()) !== 1) fail("no “Model storage location” label");
+      if ((await storagePage.getByText("Future downloads are saved here. Existing models stay in place.", { exact: true }).count()) !== 1) fail("the helper text is missing");
+      if ((await storagePage.getByRole("button", { name: "Browse" }).count()) !== 0) fail("a plain browser is offered Browse");
+      if ((await storagePage.getByRole("button", { name: "Save location" }).count()) !== 1) fail("no Save location button");
+      if ((await storagePage.locator("#storage-path").getAttribute("placeholder")) !== "/mnt/model-storage") fail("the placeholder is not /mnt/model-storage");
+      // Add a model, laid out as in the mockup: the link and the import at the
+      // top, the storage location below them; no pinned list.
+      const card = storagePage.locator("section.add-model");
+      for (const name of ["Pinned models", "SmolLM2 135M Instruct", "LFM2 1.2B", "Qwen3 1.7B", "Gemma 3 1B Instruct"]) {
+        if ((await card.getByText(name, { exact: false }).count()) !== 0) fail(`Add a model still shows “${name}”`);
+      }
+      const order = await storagePage.evaluate(() => {
+        const top = (selector) => document.querySelector(selector)?.getBoundingClientRect().top ?? NaN;
+        return { heading: top("section.add-model .card__title"), alias: top("#model-alias"), link: top("#model-url"), path: top("#model-path"), storage: top("#storage-path") };
+      });
+      if (!(order.heading < order.alias && order.alias < order.link)) fail(`the heading and the shared alias are not above the link and import (${JSON.stringify(order)})`);
+      if (!(Math.abs(order.link - order.path) < 2 && order.storage > order.path)) fail(`the link and import are not side by side above the storage location (${JSON.stringify(order)})`);
+      if ((await card.locator(".card__title").innerText()).trim() !== "Add a model") fail("the card is not headed “Add a model”");
+      if ((await storagePage.locator("#model-alias").getAttribute("placeholder")) !== "e.g. Coder") fail("the alias placeholder is not “e.g. Coder”");
+      const aliasHelp = (await storagePage.locator("#model-alias-help").innerText()).replace(/\s+/g, " ").trim();
+      if (aliasHelp !== "The short model name exposed to Lightagent and API clients. Applies to whichever model you add next; you can set or change it later.") fail(`the alias help text changed (“${aliasHelp}”)`);
+      const note = await storagePage.locator("#model-path-help").innerText();
+      if (!/Enter the full path of a \.gguf file on this machine\./.test(note)) fail(`the import note does not say where the path is (“${note}”)`);
+      if (!/registered where it lies and hashed in place; it is not\s+copied/.test(note)) fail("the import note no longer says the file is not copied");
+      for (const [width, height, suffix] of [[1440, 900, ""], [960, 640, "-960x640"]]) {
+        await storagePage.setViewportSize({ width, height });
+        await section.scrollIntoViewIfNeeded();
+        const fit = await section.evaluate((el) => {
+          const box = el.getBoundingClientRect();
+          const clipped = [...el.querySelectorAll("input, button")].some((c) => {
+            const r = c.getBoundingClientRect();
+            return r.width === 0 || r.right > box.right + 1 || r.left < box.left - 1;
+          });
+          return { clipped, overflow: el.scrollWidth > el.clientWidth + 1 };
+        });
+        if (fit.clipped || fit.overflow) fail(`at ${width}×${height} a control is clipped (${JSON.stringify(fit)})`);
+        await section.screenshot({ path: `${OUT_DIR}/models-storage-${theme}${suffix}.png` });
+        const cardFit = await card.evaluate((el) => {
+          const box = el.getBoundingClientRect();
+          const clipped = [...el.querySelectorAll("input, button")].some((c) => {
+            const r = c.getBoundingClientRect();
+            return r.width === 0 || r.right > box.right + 1 || r.left < box.left - 1;
+          });
+          return { clipped, overflow: el.scrollWidth > el.clientWidth + 1 };
+        });
+        if (cardFit.clipped || cardFit.overflow) fail(`at ${width}×${height} an Add a model control is clipped (${JSON.stringify(cardFit)})`);
+        await card.scrollIntoViewIfNeeded();
+        await card.screenshot({ path: `${OUT_DIR}/models-add-${theme}${suffix}.png` });
+      }
+      console.log(`  [${failures.some((f) => f.startsWith(`storage (${theme})`)) ? "FAIL" : "ok"}] model storage location (${theme})`);
+    } catch (err) {
+      fail(err instanceof Error ? err.message : String(err));
+      await storagePage.screenshot({ path: `${OUT_DIR}/models-storage-failure-${theme}.png`, fullPage: true }).catch(() => {});
+    }
+    if (storageErrors.length) fail(`uncaught page error — ${storageErrors[0]}`);
     await themed.close();
   }
 

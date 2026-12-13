@@ -16,9 +16,11 @@
 // Environment: ELECTRON_BIN, APP_DIR, GATEWAY_PORT, OUT_DIR, MODEL_URL,
 // MODEL_SHA256, MODEL_BYTES, and the app's own environment passed through.
 
-import { createWriteStream } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { createReadStream, createWriteStream } from "node:fs";
+import { mkdir, mkdtemp, realpath, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, sep } from "node:path";
 import { _electron as electron } from "playwright";
 
 const required = (name) => {
@@ -38,6 +40,12 @@ const FILE = new URL(MODEL_URL).pathname.split("/").pop();
 const ALIAS = "smoke-real-host";
 const TIMEOUT = Number(process.env.RENDER_SETTLE_MS ?? 30000);
 const DOWNLOAD_TIMEOUT = Number(process.env.DOWNLOAD_TIMEOUT_MS ?? 20 * 60 * 1000);
+// Where the chosen model storage directory is made: outside the app's data
+// directory, as a mounted drive would be.
+const STORAGE_ROOT = process.env.STORAGE_ROOT ?? tmpdir();
+// The same file is in the product's pinned list under this id.
+const PINNED_ID = "smollm2-135m-instruct-q4_k_m";
+const PINNED_NAME = "SmolLM2 135M Instruct";
 
 const PAINTED = { light: "#0f172a", dark: "#f1f5f9" };
 const painted = (page) =>
@@ -51,9 +59,23 @@ function check(condition, message) {
 }
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function api(path) {
-  const response = await fetch(`${GATEWAY}${path}`);
+async function api(path, init) {
+  const response = await fetch(`${GATEWAY}${path}`, init);
   return response.json();
+}
+const exists = (path) => stat(path).then(() => true, () => false);
+function sha256Of(path) {
+  return new Promise((resolve, reject) => {
+    const hash = createHash("sha256");
+    createReadStream(path)
+      .on("data", (chunk) => hash.update(chunk))
+      .on("end", () => resolve(hash.digest("hex")))
+      .on("error", reject);
+  });
+}
+async function inside(path, dir) {
+  const real = await realpath(dir).catch(() => dir);
+  return [dir, real].some((root) => path.startsWith(`${root}${sep}`));
 }
 
 const report = {
@@ -67,6 +89,7 @@ const report = {
   ui: { phases: [], determinateValues: [], intermediate: false, screenshot: null },
   catalog: null,
   installedRow: false,
+  pinned: { outcome: "not started", storage: null, path: null, sha256: null, linkFileKept: null, error: null },
 };
 
 async function setTheme(app, page, theme) {
@@ -92,7 +115,7 @@ async function main() {
   const log = createWriteStream(join(OUT_DIR, "desktop-real-host.log"));
   const env = { ...process.env };
   delete env.ELECTRON_RUN_AS_NODE;
-  for (const own of ["ELECTRON_BIN", "APP_DIR", "GATEWAY_PORT", "OUT_DIR"]) delete env[own];
+  for (const own of ["ELECTRON_BIN", "APP_DIR", "GATEWAY_PORT", "OUT_DIR", "STORAGE_ROOT"]) delete env[own];
 
   console.log(`== desktop: real-host download of ${FILE} ==`);
   const app = await electron.launch({ executablePath: ELECTRON_BIN, args: [APP_DIR], env, timeout: TIMEOUT * 2 });
@@ -190,6 +213,7 @@ async function main() {
       await page.screenshot({ path: join(OUT_DIR, "real-host-installed-light.png") });
       await setTheme(app, page, "dark");
       await page.screenshot({ path: join(OUT_DIR, "real-host-installed-dark.png") });
+      if (model) await pinnedIntoCustomStorage(page, model);
     }
   } catch (err) {
     report.outcome = report.outcome === "running" ? "error" : report.outcome;
@@ -210,6 +234,92 @@ async function main() {
     process.exit(1);
   }
   console.log("Real-host download verified.");
+}
+
+/**
+ * The pinned model, downloaded by its pinned id (the API, as the CLI does) into
+ * a model storage location chosen with the Models page's own control.
+ *
+ * The link download above put the same file in the default location under the
+ * same id, so its catalog record is removed first — the file itself is kept,
+ * and must still be there at the end: changing the storage location never
+ * moves or deletes a model that is already on disk.
+ */
+async function pinnedIntoCustomStorage(page, linked) {
+  console.log(`== pinned ${PINNED_ID} into a chosen storage location ==`);
+  const pinned = report.pinned;
+  try {
+    const removed = await api(`/api/v1/models/${encodeURIComponent(linked.id)}`, { method: "DELETE" });
+    check(removed.file_deleted === false, `the link download's record is removed and its file kept (${JSON.stringify(removed)})`);
+
+    const dir = await mkdtemp(join(STORAGE_ROOT, "lw-real-host-storage-"));
+    pinned.storage = dir;
+    await page.getByRole("button", { name: "Add model" }).click();
+    await page.locator("#storage-path").waitFor({ timeout: TIMEOUT });
+    await page.locator("#storage-path").fill(dir);
+    await page.getByRole("button", { name: "Save location" }).click();
+    await page.locator("section.storage-location .notice--info").waitFor({ timeout: TIMEOUT });
+    const storage = await api("/api/v1/gateway/storage");
+    check(storage.effective === dir && storage.custom === dir, `the Gateway saves downloads in the chosen directory (${storage.effective})`);
+    await page.locator("section.storage-location").scrollIntoViewIfNeeded();
+    await page.screenshot({ path: join(OUT_DIR, "real-host-storage-dark.png") });
+
+    // The Models page no longer lists the pinned models; the pinned catalog
+    // and its download are still the Gateway's, so the download is started
+    // through the API by id, exactly as the CLI does, and followed in the page.
+    const catalog = await api("/api/v1/catalog");
+    const entry = (catalog.data ?? []).find((m) => m.id === PINNED_ID);
+    check(entry?.name === PINNED_NAME, `the pinned catalog still offers ${PINNED_NAME} (${entry?.name})`);
+    check((await page.locator("section.add-model").getByText(PINNED_NAME).count()) === 0, "the Models page does not list it");
+    const started = await api("/api/v1/models/download", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: PINNED_ID }),
+    });
+    check(typeof started.job === "number", `the pinned download is accepted (${JSON.stringify(started)})`);
+    await page.getByRole("button", { name: "Add model" }).click();
+    await page.locator("#model-url").waitFor({ state: "detached", timeout: TIMEOUT });
+    pinned.outcome = "running";
+
+    const deadline = Date.now() + DOWNLOAD_TIMEOUT;
+    let status = null;
+    let shot = false;
+    while (Date.now() < deadline) {
+      const entry = ((await api("/api/v1/jobs")).data ?? []).find((j) => j.kind === "download" && j.subject?.name === PINNED_ID);
+      if (entry) {
+        status = entry.status;
+        if (!shot && status.stage?.stage === "downloading" && status.stage.downloaded > 0) {
+          shot = true;
+          await page.screenshot({ path: join(OUT_DIR, "real-host-pinned-downloading-dark.png") }).catch(() => {});
+        }
+        if (status.state !== "running") break;
+      }
+      await sleep(200);
+    }
+    if (status?.state !== "succeeded") {
+      pinned.outcome = status?.state ?? "timed out";
+      pinned.error = status?.error ?? null;
+      check(false, `the pinned download into the chosen directory ${pinned.outcome}: ${status?.error?.code ?? ""} ${status?.error?.message ?? ""}`);
+      return;
+    }
+    pinned.outcome = "succeeded";
+    const record = (await api("/api/v1/models")).data.find((m) => m.id === status.model);
+    pinned.path = record?.path ?? null;
+    check(!!record && (await inside(record.path, dir)), `the catalog records the pinned model in the chosen directory (${record?.path})`);
+    check(record?.verified === true && record?.sha256 === MODEL_SHA256, `it is verified against the pinned digest (${record?.integrity_label})`);
+    const landed = join(dir, FILE);
+    pinned.sha256 = (await exists(landed)) ? await sha256Of(landed) : null;
+    check(pinned.sha256 === MODEL_SHA256, `the file in the chosen directory has the pinned sha256 (${pinned.sha256})`);
+    check(!(await exists(join(dir, ".lightweight-partial", `${FILE}.part`))), "no partial file is left behind");
+    pinned.linkFileKept = await exists(linked.path);
+    check(pinned.linkFileKept, `the earlier file is still where it was (${linked.path})`);
+    await page.screenshot({ path: join(OUT_DIR, "real-host-pinned-installed-dark.png") });
+  } catch (err) {
+    pinned.outcome = pinned.outcome === "running" ? "error" : pinned.outcome;
+    pinned.error = { message: String(err) };
+    check(false, `the pinned download into a chosen directory: ${err}`);
+    await page.screenshot({ path: join(OUT_DIR, "real-host-pinned-error.png") }).catch(() => {});
+  }
 }
 
 main().catch((err) => {

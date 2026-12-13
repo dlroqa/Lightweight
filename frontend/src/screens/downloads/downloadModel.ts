@@ -59,6 +59,12 @@ export interface RowContext {
   cancelling: ReadonlySet<number>;
   /** Milliseconds since the epoch. */
   now: number;
+  /**
+   * Succeeded jobs whose model has since been removed. Without this a deleted
+   * model would come back as "Adding to your models": its job still says it
+   * succeeded, and the catalog no longer holds what it produced.
+   */
+  gone?: ReadonlySet<number>;
 }
 
 type Loose = Record<string, unknown>;
@@ -133,7 +139,7 @@ export function pendingRows(jobs: readonly Job[], context: RowContext): PendingR
     }
     if (status.state === "succeeded") {
       // Shown only until the catalog listing catches up with it.
-      if (status.model && !context.installed.has(status.model)) {
+      if (status.model && !context.installed.has(status.model) && !context.gone?.has(job.id)) {
         rows.push({ ...base, phase: "finishing", done: null, total: null, percent: null });
       }
       continue;
@@ -162,15 +168,44 @@ export function pendingRows(jobs: readonly Job[], context: RowContext): PendingR
   return rows.sort((a, b) => Number(settled(a)) - Number(settled(b)) || a.job - b.job);
 }
 
+/**
+ * Finished jobs whose model the models list does not hold (yet, or any more),
+ * as job id and model id. `gone` are those already known to be removed.
+ */
+export function unlistedResults(
+  jobs: readonly Job[],
+  installed: ReadonlySet<string>,
+  gone: ReadonlySet<number> = new Set(),
+): { job: number; model: string }[] {
+  const out: { job: number; model: string }[] = [];
+  for (const job of jobs) {
+    if (!isInstallJob(job) || gone.has(job.id) || job.status.state !== "succeeded") continue;
+    const model = job.status.model;
+    if (model && !installed.has(model)) out.push({ job: job.id, model });
+  }
+  return out;
+}
+
 /** Whether a finished job is waiting for the models list to catch up. */
-export function awaitingCatalog(jobs: readonly Job[], installed: ReadonlySet<string>): boolean {
-  return jobs.some(
-    (job) =>
-      isInstallJob(job) &&
-      job.status.state === "succeeded" &&
-      !!job.status.model &&
-      !installed.has(job.status.model),
-  );
+export function awaitingCatalog(
+  jobs: readonly Job[],
+  installed: ReadonlySet<string>,
+  gone?: ReadonlySet<number>,
+): boolean {
+  return unlistedResults(jobs, installed, gone).length > 0;
+}
+
+/**
+ * Which of `waiting` were removed, given a models listing requested after
+ * their jobs were seen to succeed. The gateway records a model in the catalog
+ * before it reports the job succeeded, so such a listing that lacks the model
+ * means it was removed since, not that it is still arriving.
+ */
+export function removedSince(
+  waiting: readonly { job: number; model: string }[],
+  listedAfter: ReadonlySet<string>,
+): number[] {
+  return waiting.filter((entry) => !listedAfter.has(entry.model)).map((entry) => entry.job);
 }
 
 /** Pinned ids being downloaded right now, so the pinned list does not offer them twice. */

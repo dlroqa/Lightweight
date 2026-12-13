@@ -25,9 +25,11 @@ import type {
   ApiKeyView,
   CreatedKey,
   GatewayBindConfig,
+  StorageLocation,
   ApiKeyLimit,
   ModelDetail,
   PinnedModel,
+  RemovalReport,
   CatalogRow,
   Remedy,
   RequestRoster,
@@ -224,7 +226,7 @@ export const api = {
       method: "POST",
     }),
   removeModel: (id: string, deleteFile: boolean) =>
-    request<{ removed: string; file_deleted: boolean }>(
+    request<RemovalReport>(
       `/api/v1/models/${encodeURIComponent(id)}?delete_file=${deleteFile}`,
       { method: "DELETE" },
     ),
@@ -335,6 +337,15 @@ export const api = {
       "/api/v1/gateway/config",
       { method: "PUT", body: JSON.stringify(body) },
     ),
+
+  /** Where downloaded models are saved, on the gateway's machine. */
+  storage: () => request<StorageLocation>("/api/v1/gateway/storage"),
+  /** Choose where future downloads are saved; `null` returns to the default. */
+  saveStorage: (path: string | null) =>
+    request<StorageLocation>("/api/v1/gateway/storage", {
+      method: "PUT",
+      body: JSON.stringify({ path }),
+    }),
 
   settings: () => request<Settings>("/api/v1/settings"),
   saveSettings: (settings: Settings) =>

@@ -535,13 +535,29 @@ pub async fn remove(
         // What is reported is what the manager actually did, not the same
         // predicate evaluated a second time here. Two copies of "was this file
         // ours to delete?" are two answers waiting to disagree.
-        Ok(removal) => axum::Json(json!({
-            "removed": removal.model.id,
-            "file_deleted": removal.file_deleted,
-        }))
+        //
+        // `file` and `path` say what became of the file and where it is, so a
+        // caller can tell "kept because it was imported" from "kept because it
+        // was not asked" without a second request. Typed, not `json!`: the path
+        // is a `PathBuf`, which `json!` would unwrap (see `ListBody`).
+        Ok(removal) => axum::Json(RemovalReport {
+            removed: removal.model.id,
+            file_deleted: removal.file_deleted,
+            file: removal.file,
+            path: removal.model.path,
+        })
         .into_response(),
         Err(err) => error_response(&err),
     }
+}
+
+/// The answer to `DELETE /api/v1/models/{id}`.
+#[derive(Debug, Serialize)]
+struct RemovalReport {
+    removed: String,
+    file_deleted: bool,
+    file: manager::RemovedFile,
+    path: PathBuf,
 }
 
 /// One address this gateway is answering on.
@@ -1063,7 +1079,8 @@ pub async fn describe_gateway(state: &GatewayState) -> GatewayReport {
         queue: state.scheduler().snapshot(),
         paths: config.paths.as_ref().map(|paths| PathsReport {
             data: paths.data_dir().to_path_buf(),
-            models: paths.models_dir(),
+            // Where downloads go now; the default unless an operator chose.
+            models: crate::storage::effective_models_dir(paths),
             logs: paths.logs_dir(),
         }),
     }
