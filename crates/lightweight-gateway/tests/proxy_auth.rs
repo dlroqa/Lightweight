@@ -662,8 +662,7 @@ async fn a_dual_stack_listener_treats_its_connector_as_the_proxy() {
 #[tokio::test]
 async fn the_storage_location_is_changed_only_from_this_machine() {
     ensure_provider();
-    let (server, ordinary) =
-        Server::start_with_store(IpAddr::V4(Ipv4Addr::LOCALHOST), true).await;
+    let (server, ordinary) = Server::start_with_store(IpAddr::V4(Ipv4Addr::LOCALHOST), true).await;
     let storage = |headers: Vec<(&'static str, String)>| {
         let mut builder = server
             .client

@@ -1006,7 +1006,6 @@ async function importScenario({ app, page, fixture, theme, T, row, pill, newJob,
   await page.locator("#alias-edit").fill(renamed);
   await page.locator("#alias-edit").press("Enter");
   check(await waitFor(T("the alias is renamed later"), async () => (await models()).some((m) => m.path === pickedReal && m.alias === renamed) || "not yet"), T("an alias can be changed after the model is added"));
-  await page.locator("tbody tr:not(.pending-row)", { hasText: renamed }).first().click();
 
   // A file named .gguf that is not GGUF: still refused by the Gateway.
   const countBefore = (await models()).length;
