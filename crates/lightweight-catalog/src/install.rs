@@ -1114,6 +1114,7 @@ mod tests {
 
     /// A plan for a known size, to a host where nothing listens: the request
     /// itself fails at once, so whichever check runs first decides the code.
+    #[cfg(unix)]
     fn sized_plan(total: u64) -> Plan {
         Plan {
             id: "m".into(),
