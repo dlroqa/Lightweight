@@ -572,6 +572,32 @@ cloudflared tunnel route dns lightweight api.example.com
 cloudflared tunnel run lightweight           # or: sudo cloudflared service install
 ```
 
+**The proxy must set `CF-Connecting-IP` on every request it relays**, and
+overwrite any value a client sent. Cloudflare's edge does. That header is how
+the gateway tells a relayed request from a process on this machine: with
+`--behind-proxy`, a request that carries it always needs the key, even on the
+panel's `/api/v1` surface, while one without it that arrives over loopback is
+treated as local. A different proxy in front of a `--behind-proxy` gateway has
+to be configured to set the header too, or every caller it relays is treated as
+local on `/api/v1`.
+
+On 0.8.1 and earlier, `--behind-proxy` did not apply that rule: every relayed
+request reached `/api/v1` without a key, because it arrived from loopback.
+Until you can update, publish only the OpenAI surface. Route `/v1/` paths to
+the gateway and give every other path a 404 in the tunnel's ingress:
+
+```yaml
+ingress:
+  - hostname: api.example.com
+    path: ^/v1/
+    service: http://localhost:11434
+  - service: http_status:404
+```
+
+Or put the hostname behind a
+[Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/policies/access/)
+policy.
+
 `HERMES_BEHIND_PROXY=1` does the same as the flag, for a service file that would
 rather not carry it on the command line. One edge to know: Cloudflare's edge
 drops a request whose first byte takes longer than ~100 s, so for a cold load or

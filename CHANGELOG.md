@@ -41,6 +41,26 @@ All notable changes to this project are documented in this file.
 
 ### Security
 
+- **`--behind-proxy` left the panel's control API open to anyone reaching the
+  tunnel.** The gateway serves its `/api/v1` control surface without a key to a
+  caller on this machine, and it decided that from the socket alone. Behind a
+  Cloudflare Tunnel the connector runs on this machine, so every relayed
+  request arrived from `127.0.0.1` and was admitted without the key that
+  `--behind-proxy` requires. An anonymous internet caller could read the
+  system report, logs, request list, saved conversations, settings and the
+  (redacted) key list; run inference through `/api/v1/chat/completions` with
+  no key and no per-key rate limit; download, import, load, unload, rename and
+  remove models; start benchmarks and cancel jobs; and change settings or
+  delete conversations. Minting or revoking keys, changing key limits and the
+  bind configuration were not reachable: those already checked the forwarded
+  address. The OpenAI surface under `/v1` was not affected. A request that
+  carries `CF-Connecting-IP` on a gateway started with `--behind-proxy` is now
+  never treated as this machine, whatever the value, so the key applies to it.
+  A local process talking to the gateway directly sends no such header and
+  keeps key-free panel access. Affected: 0.2.3, 0.2.4 and 0.4.0 through 0.8.1,
+  when run with `--behind-proxy` (or `HERMES_BEHIND_PROXY`, or under
+  `hermes fleet`). See the README's Cloudflare Tunnel section for the
+  proxy's requirement and a mitigation on those versions.
 - **A model link's secrets could appear in a failed download's message.** When
   a link download failed, its reason carried the whole link, because the HTTP
   library appends the URL to its errors. That included a token in the query

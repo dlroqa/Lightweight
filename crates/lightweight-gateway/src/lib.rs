@@ -180,9 +180,18 @@ pub fn app(state: Arc<GatewayState>) -> Router {
         // This has to be the outermost layer. It removes a marker supplied by
         // a client before adding one only for an actual loopback peer, so a
         // remote caller cannot turn an unauthenticated request into panel
-        // access by copying the header name.
-        .layer(axum::middleware::from_fn(mark_loopback_control))
+        // access by copying the header name. It is handed the proxy trust as
+        // its own state because the `Extension` above sits *inside* it and is
+        // not on the request yet when this runs.
+        .layer(axum::middleware::from_fn_with_state(
+            trust_forwarded,
+            mark_loopback_control,
+        ))
 }
+
+/// The header a Cloudflare Tunnel (or any trusted proxy) puts the real client
+/// address in. Lower-case because that is how `http` stores header names.
+const FORWARDED_CLIENT_HEADER: &str = "cf-connecting-ip";
 
 /// Whether a request is bound for the panel's own control API under `/api/v1`.
 ///
@@ -206,7 +215,20 @@ fn is_panel_management_path(path: &str) -> bool {
 /// page that can load the panel. A process on the gateway's loopback interface
 /// is already inside the machine boundary, so it may use the control API
 /// without a bearer token. Remote requests remain subject to normal auth.
+///
+/// Behind a trusted proxy (`--behind-proxy`) a loopback socket is no longer
+/// proof of a local caller: the tunnel's connector runs on this machine, so
+/// every request it relays arrives from `127.0.0.1`. Such a request carries
+/// the proxy's `CF-Connecting-IP`, and one that does is never marked, whatever
+/// the header says and even if it does not parse: a proxied request is not
+/// "this machine", and the key the gateway was started with applies to it. A
+/// process on this machine that talks to the gateway directly sends no such
+/// header and keeps its key-free access to the panel's surface. A local client
+/// that adds the header only gives up its own exemption. The proxy must set (or
+/// overwrite) the header on every request it relays, as Cloudflare's does;
+/// without trust the header is ignored entirely, as before.
 async fn mark_loopback_control(
+    axum::extract::State(TrustForwarded(trust_forwarded)): axum::extract::State<TrustForwarded>,
     mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
@@ -215,10 +237,11 @@ async fn mark_loopback_control(
         .extensions()
         .get::<ConnectInfo<std::net::SocketAddr>>()
         .is_none_or(|ConnectInfo(peer)| peer.ip().is_loopback());
+    let is_proxied = trust_forwarded && request.headers().contains_key(FORWARDED_CLIENT_HEADER);
 
     let headers = request.headers_mut();
     headers.remove(routes::LOCAL_CONTROL_HEADER);
-    if is_panel_management && is_loopback {
+    if is_panel_management && is_loopback && !is_proxied {
         headers.insert(
             HeaderName::from_static(routes::LOCAL_CONTROL_HEADER),
             HeaderValue::from_static("1"),
