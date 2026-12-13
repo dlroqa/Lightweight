@@ -39,7 +39,7 @@ describe("storageSummary", () => {
 
   it("names the default when a custom location is set", () => {
     const line = storageSummary({ ...base, custom: "/mnt/model-storage", effective: "/mnt/model-storage" }, fmt);
-    assert.match(line, /^Default location: \/home\/op\/\.local\/share\/lightweight\/models\./);
+    assert.match(line, /^Default location: \/var\/lib\/op\/\.local\/share\/lightweight\/models\./);
   });
 
   it("claims no free space for a location it cannot use", () => {
