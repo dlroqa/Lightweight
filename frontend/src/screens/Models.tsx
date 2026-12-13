@@ -54,8 +54,13 @@ export function Models() {
     [models.data],
   );
   const jobList = jobs.data ?? [];
+  // Finished jobs whose model this window has seen in the list.
+  const arrived = useRef(new Set<number>());
   for (const job of jobList) {
     if (isInstallJob(job) && isRunning(job)) seen.current.add(job.id);
+    if (isInstallJob(job) && job.status.state === "succeeded" && job.status.model && installed.has(job.status.model)) {
+      arrived.current.add(job.id);
+    }
   }
   // Finished jobs whose model was removed since (here, by another client or
   // with the CLI): never shown again as "Adding to your models".
@@ -71,9 +76,16 @@ export function Models() {
   const anyRunning = jobList.some((job) => isInstallJob(job) && isRunning(job));
   const catching = awaitingCatalog(jobList, installed, gone);
   // A finished job's model missing from the list is either still arriving or
-  // already removed. A listing asked for now, after the success was seen,
-  // tells which: the gateway records the model before it reports the job done.
-  const unlistedKey = JSON.stringify(unlistedResults(jobList, installed, gone));
+  // already removed. It was removed when this window has seen it listed, or
+  // when the job had already finished before this window saw it run (after a
+  // reload, say) and a listing asked for now still lacks it: the gateway
+  // records the model before it reports the job done. A download watched to
+  // its end here keeps "Adding" until the list holds it, as before.
+  const unlistedKey = JSON.stringify(
+    unlistedResults(jobList, installed, gone).filter(
+      (entry) => arrived.current.has(entry.job) || !seen.current.has(entry.job),
+    ),
+  );
   useEffect(() => {
     const waiting = JSON.parse(unlistedKey) as { job: number; model: string }[];
     if (waiting.length === 0) return;
