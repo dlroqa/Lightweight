@@ -11,7 +11,7 @@ const base: CatalogRow = {
   id: "ii-search-4b.q8_0",
   alias: "Spark",
   name: "II Search 4B",
-  path: "/home/op/.local/share/lightweight/models/ii-search-4b.q8_0.gguf",
+  path: "/var/lib/op/.local/share/lightweight/models/ii-search-4b.q8_0.gguf",
   bytes: 4_692_000_000,
   sha256: "0".repeat(64),
   architecture: "qwen3",
