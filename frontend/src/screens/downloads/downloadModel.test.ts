@@ -13,7 +13,9 @@ import {
   pendingRows,
   percentOf,
   RECENT_MS,
+  removedSince,
   type RowContext,
+  unlistedResults,
 } from "./downloadModel.ts";
 
 const NOW = 1_800_000_000_000;
@@ -194,5 +196,27 @@ describe("helpers", () => {
       job(3, downloading(1, 2), { subject: { source: "link", name: "x.gguf" } }),
     ];
     assert.deepEqual([...activePinned(jobs)], ["smollm2"]);
+  });
+});
+
+describe("a model deleted after its download finished", () => {
+  const done = job(7, { state: "succeeded", model: "spark" });
+  it("is still shown arriving while the listing has not caught up", () => {
+    assert.equal(pendingRows([done], context()).length, 1);
+    assert.equal(awaitingCatalog([done], new Set()), true);
+  });
+  it("is not brought back as Adding once it is known to be removed", () => {
+    const gone = new Set([7]);
+    assert.equal(pendingRows([done], context({ gone })).length, 0);
+    assert.equal(awaitingCatalog([done], new Set(), gone), false);
+    assert.deepEqual(unlistedResults([done], new Set(), gone), []);
+  });
+  it("a listing asked for after the success decides which were removed", () => {
+    const waiting = unlistedResults([done, job(8, { state: "succeeded", model: "keeper" })], new Set());
+    assert.deepEqual(waiting, [
+      { job: 7, model: "spark" },
+      { job: 8, model: "keeper" },
+    ]);
+    assert.deepEqual(removedSince(waiting, new Set(["keeper"])), [7]);
   });
 });

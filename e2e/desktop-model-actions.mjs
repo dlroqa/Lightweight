@@ -529,6 +529,14 @@ async function scenario({ app, page, host, at, theme, fixtures }) {
   check(!(await exists(spark.path)), T("its downloaded file is deleted"));
   await shoot("deleted");
 
+  // A removed model's finished job must not bring it back as a pending row
+  // ("Adding to your models"), now or after a reload.
+  const phantom = page.locator("tr.pending-row", { hasText: "Adding to your models" });
+  check(await waitFor(T("no removed model is shown as arriving"), async () => (await phantom.count()) === 0 || `${await phantom.count()} phantom row(s)`), T("no deleted model comes back as “Adding to your models”"));
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await trigger(`Keeper-${theme}`).waitFor({ timeout: TIMEOUT });
+  check(await waitFor(T("none after a reload either"), async () => (await phantom.count()) === 0 || `${await phantom.count()} phantom row(s)`), T("nor after reloading the page"));
+
   // --- 10. nothing else changed ----------------------------------------------------
   for (const [path, digest] of fingerprints) {
     if (path === minePath) continue;

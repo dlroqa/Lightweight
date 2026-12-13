@@ -18,6 +18,8 @@ import {
   isInstallJob,
   isRunning,
   pendingRows,
+  removedSince,
+  unlistedResults,
   type PendingRow,
 } from "./downloads/downloadModel";
 import { DeleteModelDialog } from "./models/DeleteModelDialog";
@@ -55,15 +57,39 @@ export function Models() {
   for (const job of jobList) {
     if (isInstallJob(job) && isRunning(job)) seen.current.add(job.id);
   }
+  // Finished jobs whose model was removed since (here, by another client or
+  // with the CLI): never shown again as "Adding to your models".
+  const [gone, setGone] = useState<Set<number>>(() => new Set());
   const pending = pendingRows(jobList, {
     installed,
     seen: seen.current,
     dismissed,
     cancelling,
     now: Date.now(),
+    gone,
   });
   const anyRunning = jobList.some((job) => isInstallJob(job) && isRunning(job));
-  const catching = awaitingCatalog(jobList, installed);
+  const catching = awaitingCatalog(jobList, installed, gone);
+  // A finished job's model missing from the list is either still arriving or
+  // already removed. A listing asked for now, after the success was seen,
+  // tells which: the gateway records the model before it reports the job done.
+  const unlistedKey = JSON.stringify(unlistedResults(jobList, installed, gone));
+  useEffect(() => {
+    const waiting = JSON.parse(unlistedKey) as { job: number; model: string }[];
+    if (waiting.length === 0) return;
+    let live = true;
+    void api
+      .models()
+      .then((rows) => {
+        if (!live) return;
+        const removedJobs = removedSince(waiting, new Set(rows.map((row) => row.id)));
+        if (removedJobs.length > 0) setGone((current) => new Set([...current, ...removedJobs]));
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [unlistedKey]);
   useEffect(() => setWatching(anyRunning || catching), [anyRunning, catching]);
   // A finished download is reconciled with the catalog: the listing is asked
   // again until it holds the new model, and the pending row then gives way to
