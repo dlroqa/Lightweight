@@ -565,6 +565,29 @@ async fn no_relayed_shape_reaches_the_control_surface_without_a_key() {
     }
 }
 
+/// Deleting a model, and its downloaded file, is a keyed control like loading
+/// one. Through a proxy, no shape of relayed request may do it without a key:
+/// the refusal must come before the catalog is even consulted.
+#[tokio::test]
+async fn no_relayed_shape_deletes_a_model_without_a_key() {
+    ensure_provider();
+    let server = Server::start(IpAddr::V4(Ipv4Addr::LOCALHOST), true).await;
+    for shape in relayed_shapes() {
+        for path in [
+            "/api/v1/models/some-model?delete_file=true",
+            "/api/v1/models/some-model",
+        ] {
+            assert_eq!(
+                server
+                    .send(reqwest::Method::DELETE, path, &shape, None)
+                    .await,
+                401,
+                "DELETE {path} with {shape:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_direct_local_caller_keeps_machine_only_controls() {
     ensure_provider();

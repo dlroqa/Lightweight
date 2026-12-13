@@ -114,6 +114,18 @@ pub enum ManagerError {
     #[error("{id} is in the catalog but its file is missing from {path}")]
     FileMissing { id: String, path: PathBuf },
 
+    /// Removing a model was asked to delete its downloaded file, and the
+    /// delete failed. The record was put back, so the catalog still lists the
+    /// model and the file it names is still there: nothing half-happened.
+    #[error(
+        "the file of {id} at {path} could not be deleted ({reason}); the model is still installed"
+    )]
+    FileNotDeleted {
+        id: String,
+        path: PathBuf,
+        reason: String,
+    },
+
     /// The load does not fit, and the estimate that says so came with the
     /// remedies for making it fit.
     ///
@@ -149,6 +161,7 @@ impl Actionable for ManagerError {
             Self::NoCatalog => "no_model_catalog",
             Self::DrainTimedOut { .. } => "drain_timed_out",
             Self::FileMissing { .. } => "model_file_not_found",
+            Self::FileNotDeleted { .. } => "model_file_not_deleted",
             Self::MemoryProbe(err) => err.code(),
             // The same code `BackendError::InsufficientMemory` reports, because
             // this is the same condition and clients route on it.
@@ -168,6 +181,9 @@ impl Actionable for ManagerError {
             Self::NoCatalog => ErrorKind::Internal,
             Self::DrainTimedOut { .. } => ErrorKind::Unavailable,
             Self::FileMissing { .. } => ErrorKind::NotFound,
+            // Not the caller's mistake, and retrying unchanged usually fails
+            // the same way: a permission, or a file another program holds.
+            Self::FileNotDeleted { .. } => ErrorKind::Internal,
             Self::MemoryProbe(err) => err.kind(),
             Self::Insufficient { .. } => ErrorKind::ResourceExhausted,
         }
@@ -192,6 +208,10 @@ impl Actionable for ManagerError {
                     section: SettingsSection::Models,
                 },
             )],
+            Self::FileNotDeleted { .. } => vec![Remedy::new(
+                "Check that the file and its folder can be changed by the user running Lightweight, and that no other program has it open, then try again",
+                RemedyAction::RetryAfter { seconds: 5 },
+            )],
             Self::MemoryProbe(err) => err.remedies(),
             // The whole point of the variant: "Reduce the context to 4096
             // tokens", "Quantize the KV cache to q8_0, saving about 84 MiB",
@@ -210,7 +230,24 @@ impl Actionable for ManagerError {
 #[derive(Clone, Debug)]
 pub struct Removal {
     pub model: InstalledModel,
+    /// Whether the file is gone because of this removal. The same as
+    /// `file == RemovedFile::Deleted`; kept because the API has always said it.
     pub file_deleted: bool,
+    pub file: RemovedFile,
+}
+
+/// What became of a removed model's file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemovedFile {
+    /// Deleted, as asked: a file this program downloaded.
+    Deleted,
+    /// Left where it is: not asked to delete it, or it was imported (the
+    /// user's own file), or another catalog entry still names the same path.
+    Kept,
+    /// Asked to delete a downloaded file that was already not there - an
+    /// unmounted drive, or a file removed by hand. Nothing was deleted.
+    AlreadyMissing,
 }
 
 /// The catalog, and the operations that change it.
@@ -449,13 +486,26 @@ impl ModelManager {
     /// Forget a model, and optionally delete the file.
     ///
     /// Refuses while the model is the one loaded: deleting the weights out from
-    /// under a running engine is not a state worth supporting.
+    /// under a running engine is not a state worth supporting. Refuses, too,
+    /// while a load, download or import is running: a load may be between
+    /// resolving this record and the engine opening its file, and a download
+    /// may be about to replace it. Both are refusals, never waits or
+    /// interruptions, the same way those operations refuse each other.
+    ///
+    /// Either the whole removal happens or none of it does. The record is
+    /// taken out and the catalog saved first; if the save fails, the record is
+    /// put back. If deleting the file then fails, the record is put back and
+    /// saved again, so the catalog never forgets a model whose file is still
+    /// there. Only the one file the record names is ever deleted: never its
+    /// directory, never a file another record also names, and never a file
+    /// that was imported rather than downloaded.
     pub async fn remove(
         &self,
         id: &str,
         delete_file: bool,
         resident: Option<&ModelId>,
     ) -> Result<Removal, ManagerError> {
+        let _busy = self.operation.try_lock().map_err(|_| ManagerError::Busy)?;
         let mut catalog = self.catalog.lock().await;
         // By alias or by id; whichever it was, what is removed is the record,
         // and its alias goes with it.
@@ -471,20 +521,53 @@ impl ModelManager {
 
         let id = model.id.clone();
         let removed = catalog.remove(&id)?;
-        catalog.save()?;
+        if let Err(err) = catalog.save() {
+            // The file on disk still lists the model; so must the catalog in
+            // memory, or the next unrelated save would complete this removal.
+            restore(&mut catalog, removed);
+            return Err(err.into());
+        }
 
-        let file_deleted = delete_file
-            && removed.is_ours_to_delete()
-            && std::fs::remove_file(&removed.path).is_ok();
+        let shared = catalog.models().any(|other| other.path == removed.path);
+        let file = if !delete_file || !removed.is_ours_to_delete() || shared {
+            RemovedFile::Kept
+        } else {
+            match std::fs::remove_file(&removed.path) {
+                Ok(()) => RemovedFile::Deleted,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    RemovedFile::AlreadyMissing
+                }
+                Err(err) => {
+                    let path = removed.path.clone();
+                    restore(&mut catalog, removed);
+                    if let Err(save) = catalog.save() {
+                        // The catalog in memory lists the model again, and the
+                        // next save writes it; this one failing is worth a line.
+                        tracing::warn!(
+                            target: targets::MODEL,
+                            id = %id,
+                            error = %save,
+                            "could not re-save the catalog after a failed file delete"
+                        );
+                    }
+                    return Err(ManagerError::FileNotDeleted {
+                        id,
+                        path,
+                        reason: err.to_string(),
+                    });
+                }
+            }
+        };
         tracing::info!(
             target: targets::MODEL,
             id = %removed.id,
-            file_deleted,
+            file = ?file,
             "model removed from the catalog"
         );
         Ok(Removal {
             model: removed,
-            file_deleted,
+            file_deleted: file == RemovedFile::Deleted,
+            file,
         })
     }
 
@@ -518,6 +601,14 @@ impl ModelManager {
         // a remembered default, nothing more.
         let _ = catalog.save();
     }
+}
+
+/// Put a record that was just taken out back into the catalog.
+///
+/// It cannot clash: the catalog is locked, and the record left it a moment ago.
+/// Should it ever, the record is kept by `replace` rather than lost.
+fn restore(catalog: &mut CatalogStore, model: InstalledModel) {
+    catalog.replace(model);
 }
 
 /// Where a download starting now should go, given the installer's defaults and
@@ -1256,5 +1347,271 @@ mod tests {
         assert!(message.contains("qwen3"));
         assert!(message.contains("gone.gguf"));
         assert_eq!(err.http_status(), 404);
+    }
+
+    // --- removal ---------------------------------------------------------
+
+    /// A fresh directory for one removal test, removed when dropped.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "hermes-remove-{tag}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).expect("scratch dir");
+            Self(dir)
+        }
+
+        fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
+            let path = self.0.join(name);
+            std::fs::write(&path, bytes).expect("write");
+            path
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A catalog record, as an install would leave it, for `path`.
+    fn record(id: &str, path: PathBuf, source: lightweight_catalog::Source) -> InstalledModel {
+        InstalledModel {
+            id: id.into(),
+            alias: None,
+            name: id.into(),
+            path,
+            bytes: 4,
+            sha256: "0".repeat(64),
+            integrity: lightweight_catalog::Integrity::Recorded,
+            source,
+            architecture: "llama".into(),
+            supported: true,
+            param_count: None,
+            quantization: None,
+            context_length: None,
+            weight_bytes: None,
+            added_at: 0,
+            last_loaded_at: None,
+            last_n_ctx: None,
+        }
+    }
+
+    fn downloaded() -> lightweight_catalog::Source {
+        lightweight_catalog::Source::Link {
+            url: "https://example.invalid/m.gguf".into(),
+        }
+    }
+
+    fn imported(path: &std::path::Path) -> lightweight_catalog::Source {
+        lightweight_catalog::Source::Import {
+            original_path: path.to_path_buf(),
+        }
+    }
+
+    async fn holding(manager: &ModelManager, models: Vec<InstalledModel>) {
+        let mut catalog = manager.catalog.lock().await;
+        for model in models {
+            catalog.insert(model).expect("insert");
+        }
+    }
+
+    #[tokio::test]
+    async fn removing_a_downloaded_model_deletes_its_file_and_nothing_beside_it() {
+        let dir = Scratch::new("downloaded");
+        let file = dir.file("ours.gguf", b"GGUF");
+        let neighbour = dir.file("neighbour.gguf", b"GGUF");
+        let partial = dir.file("other.gguf.part", b"GG");
+        let manager = manager();
+        holding(
+            &manager,
+            vec![
+                record("ours", file.clone(), downloaded()),
+                record("neighbour", neighbour.clone(), downloaded()),
+            ],
+        )
+        .await;
+
+        let removal = manager.remove("ours", true, None).await.expect("removed");
+        assert_eq!(removal.file, RemovedFile::Deleted);
+        assert!(removal.file_deleted);
+        assert!(!file.exists(), "the downloaded file is still there");
+        assert!(neighbour.is_file() && partial.is_file() && dir.0.is_dir());
+        assert!(manager.get("ours").await.is_none());
+        assert!(
+            manager.get("neighbour").await.is_some(),
+            "another model went with it"
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_a_downloaded_model_without_asking_keeps_its_file() {
+        let dir = Scratch::new("kept");
+        let file = dir.file("ours.gguf", b"GGUF");
+        let manager = manager();
+        holding(&manager, vec![record("ours", file.clone(), downloaded())]).await;
+
+        let removal = manager.remove("ours", false, None).await.expect("removed");
+        assert_eq!(removal.file, RemovedFile::Kept);
+        assert!(!removal.file_deleted);
+        assert!(file.is_file());
+        assert!(manager.get("ours").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_imported_file_is_never_deleted_even_when_asked() {
+        let dir = Scratch::new("imported");
+        let file = dir.file("theirs.gguf", b"GGUF");
+        let manager = manager();
+        holding(
+            &manager,
+            vec![record("theirs", file.clone(), imported(&file))],
+        )
+        .await;
+
+        let removal = manager.remove("theirs", true, None).await.expect("removed");
+        assert_eq!(removal.file, RemovedFile::Kept);
+        assert!(!removal.file_deleted);
+        assert_eq!(std::fs::read(&file).expect("still there"), b"GGUF");
+        assert!(manager.get("theirs").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_file_another_entry_still_names_is_kept() {
+        let dir = Scratch::new("shared");
+        let file = dir.file("shared.gguf", b"GGUF");
+        let manager = manager();
+        holding(
+            &manager,
+            vec![
+                record("first", file.clone(), downloaded()),
+                record("second", file.clone(), downloaded()),
+            ],
+        )
+        .await;
+
+        let removal = manager.remove("first", true, None).await.expect("removed");
+        assert_eq!(removal.file, RemovedFile::Kept);
+        assert!(file.is_file(), "a file the other entry needs was deleted");
+        assert!(manager.get("second").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_downloaded_file_already_gone_is_reported_as_such() {
+        let dir = Scratch::new("missing");
+        let manager = manager();
+        holding(
+            &manager,
+            vec![record("gone", dir.0.join("gone.gguf"), downloaded())],
+        )
+        .await;
+
+        let removal = manager.remove("gone", true, None).await.expect("removed");
+        assert_eq!(removal.file, RemovedFile::AlreadyMissing);
+        assert!(!removal.file_deleted);
+        assert!(manager.get("gone").await.is_none());
+        assert!(dir.0.is_dir());
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cannot_be_deleted_leaves_the_model_installed() {
+        // A directory where the file should be: `remove_file` refuses it on
+        // every platform, as it would a file held open or without permission.
+        let dir = Scratch::new("undeletable");
+        let stuck = dir.0.join("stuck.gguf");
+        std::fs::create_dir_all(stuck.join("inside")).expect("dir");
+        let manager = manager();
+        holding(&manager, vec![record("stuck", stuck.clone(), downloaded())]).await;
+
+        let err = manager
+            .remove("stuck", true, None)
+            .await
+            .expect_err("a failed delete must not report success");
+        assert_eq!(err.code(), "model_file_not_deleted");
+        assert_eq!(err.http_status(), 500);
+        assert_eq!(err.remedies().len(), 1);
+        let message = err.to_string();
+        assert!(
+            message.contains("stuck") && message.contains("still installed"),
+            "{message}"
+        );
+        assert!(
+            manager.get("stuck").await.is_some(),
+            "the record was not put back"
+        );
+        assert!(
+            stuck.join("inside").is_dir(),
+            "something under the path was removed"
+        );
+    }
+
+    #[tokio::test]
+    async fn removal_is_refused_while_another_model_operation_runs() {
+        let dir = Scratch::new("busy");
+        let file = dir.file("ours.gguf", b"GGUF");
+        let manager = manager();
+        holding(&manager, vec![record("ours", file.clone(), downloaded())]).await;
+
+        let held = manager
+            .operation
+            .try_lock()
+            .expect("nothing else is running");
+        let err = manager
+            .remove("ours", true, None)
+            .await
+            .expect_err("a removal during a load or download must be refused");
+        assert_eq!(err.code(), "model_operation_in_progress");
+        assert!(file.is_file());
+        assert!(manager.get("ours").await.is_some());
+
+        drop(held);
+        assert_eq!(
+            manager
+                .remove("ours", true, None)
+                .await
+                .expect("removed")
+                .file,
+            RemovedFile::Deleted
+        );
+    }
+
+    #[tokio::test]
+    async fn a_catalog_that_cannot_be_saved_keeps_the_model_and_its_file() {
+        let dir = Scratch::new("unsaved");
+        let file = dir.file("ours.gguf", b"GGUF");
+        let catalog_path = dir.0.join("catalog.json");
+        let mut catalog = CatalogStore::open(&catalog_path).expect("catalog");
+        catalog
+            .insert(record("ours", file.clone(), downloaded()))
+            .expect("insert");
+        catalog.save().expect("first save");
+        let manager = ModelManager::new(
+            catalog,
+            Installer::new(dir.0.join("models"), dir.0.join("downloads")).expect("installer"),
+            RuntimeDefaults::default(),
+        );
+        // A non-empty directory where the catalog file goes: the atomic rename
+        // that saves it now fails, on every platform.
+        std::fs::remove_file(&catalog_path).expect("remove the catalog file");
+        std::fs::create_dir_all(catalog_path.join("blocker")).expect("block the save");
+
+        let err = manager
+            .remove("ours", true, None)
+            .await
+            .expect_err("an unsaved removal must not report success");
+        assert_eq!(err.code(), "io_error");
+        assert!(
+            manager.get("ours").await.is_some(),
+            "the record was lost from memory"
+        );
+        assert!(
+            file.is_file(),
+            "the file was deleted although the catalog was not saved"
+        );
     }
 }

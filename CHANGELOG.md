@@ -30,6 +30,19 @@ All notable changes to this project are documented in this file.
   page says it is on the gateway's machine. The file is still registered and
   hashed where it lies, never copied.
 
+- **Model actions menu and Delete model.** The ⋮ button at the end of each
+  installed model's row in the Models table opens a menu with **Model
+  settings** (the model's detail card: alias, load options, Load/Unload) and
+  **Delete model**. Deleting asks first, naming the model and saying what
+  happens to its file. A downloaded model is removed and its file deleted. An
+  imported model is only removed from the list, and its original file is kept:
+  Lightweight never deletes a file it did not download. A loaded model must be
+  unloaded first, and removal waits for a running download, import or load.
+  Nothing is unloaded or cancelled for you. The menu and dialog work from the
+  keyboard and stay inside the window at its smallest size, in light and dark.
+  `DELETE /api/v1/models/{id}` now also reports `file` (`deleted`, `kept` or
+  `already_missing`) and `path`.
+
 ### Changed
 
 - **Add a model is reorganised.** The card now opens with the shared
@@ -40,6 +53,15 @@ All notable changes to this project are documented in this file.
   through `GET /api/v1/catalog` and `POST /api/v1/models/download`.
 
 ### Fixed
+
+- **Removing a model is all or nothing.** `DELETE /api/v1/models/{id}` could
+  race a load or download of the same model, now refused with
+  `model_operation_in_progress` as those operations refuse each other. A file
+  that could not be deleted was reported only as `file_deleted: false` after
+  the model had already left the catalog; the model is now kept and the
+  request fails with `model_file_not_deleted`. A catalog that could not be
+  saved no longer drops the model from memory. A file another catalog entry
+  still names is never deleted.
 
 - **A finished download could overwrite a file it did not own.** A download
   was renamed over any file already holding its name in the models directory.
