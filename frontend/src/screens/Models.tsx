@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Download, FolderOpen, HardDriveDownload, MoreVertical, RefreshCw } from "lucide-react";
+import { Download, FolderOpen, HardDriveDownload, RefreshCw, Settings as SettingsIcon, Trash2 } from "lucide-react";
 
 import { api, ApiError, followJob } from "../api/client";
 import { bytes, contextLength, parameters } from "../api/format";
@@ -20,6 +20,9 @@ import {
   pendingRows,
   type PendingRow,
 } from "./downloads/downloadModel";
+import { DeleteModelDialog } from "./models/DeleteModelDialog";
+import { RowActions } from "./models/RowActions";
+import { displayName, removalOutcome } from "./models/removal";
 
 /** Where dismissed download outcomes are remembered for this window. */
 const DISMISSED_KEY = "hermes.models.dismissed-jobs";
@@ -87,6 +90,17 @@ export function Models() {
   // "Reduce the context to N tokens" and "Quantize the KV cache" attached.
   const [failure, setFailure] = useState<ApiError | null>(null);
   const [adding, setAdding] = useState(false);
+
+  // Removing a model: which one the confirmation is open for (with the button
+  // that opened it, to give focus back), the request in flight, and its
+  // failure. The outcome of the last removal is said once, above the table.
+  const [removing, setRemoving] = useState<{ model: CatalogRow; trigger: HTMLElement | null } | null>(null);
+  const [removeWorking, setRemoveWorking] = useState(false);
+  const [removeError, setRemoveError] = useState<ApiError | null>(null);
+  const [removed, setRemoved] = useState<string | null>(null);
+  const removedNotice = useRef<HTMLDivElement>(null);
+  // "Model settings" opens the detail card and moves focus there.
+  const [focusDetail, setFocusDetail] = useState(false);
 
   // The list is polled; the detail is fetched only for the row in hand. That
   // split is the whole reason the detail endpoint exists — it opens the GGUF,
@@ -176,6 +190,72 @@ export function Models() {
     [dismissJob, refreshJobs],
   );
 
+  /** The live row for the model the dialog is about, or its snapshot. */
+  const removingRow = removing
+    ? (models.data?.find((model) => model.id === removing.model.id) ?? removing.model)
+    : null;
+
+  function openSettings(id: string) {
+    setSelected(id);
+    setFocusDetail(true);
+  }
+
+  useEffect(() => {
+    if (!focusDetail || !selected) return;
+    const card = document.querySelector<HTMLElement>("section.model-details");
+    if (!card) return;
+    // Focusable from script only, so Tab order is unchanged.
+    card.setAttribute("tabindex", "-1");
+    card.scrollIntoView({ block: "start" });
+    card.focus({ preventScroll: true });
+    setFocusDetail(false);
+  }, [focusDetail, selected]);
+
+  function closeRemoval() {
+    const trigger = removing?.trigger;
+    setRemoving(null);
+    setRemoveError(null);
+    if (trigger?.isConnected) trigger.focus();
+  }
+
+  async function confirmRemoval(deleteFile: boolean) {
+    if (!removingRow) return;
+    const model = removingRow;
+    setRemoveWorking(true);
+    setRemoveError(null);
+    try {
+      const report = await api.removeModel(model.id, deleteFile);
+      if (selected === model.id) setSelected(null);
+      setRemoving(null);
+      setRemoved(removalOutcome(model, report));
+    } catch (cause) {
+      const error =
+        cause instanceof ApiError
+          ? cause
+          : new ApiError(0, "unexpected", cause instanceof Error ? cause.message : String(cause), []);
+      // What is really there decides what is said: a request whose answer was
+      // lost may still have removed the model, and the dialog must not then
+      // claim that nothing happened.
+      const listed = await api.models().catch(() => null);
+      if (listed && !listed.some((row) => row.id === model.id)) {
+        if (selected === model.id) setSelected(null);
+        setRemoving(null);
+        setRemoved(
+          `“${displayName(model)}” is no longer in your models, but the answer to the request was lost (${error.message}). Check whether its file is still at ${model.path}.`,
+        );
+      } else {
+        setRemoveError(error);
+      }
+    } finally {
+      setRemoveWorking(false);
+      models.refresh();
+    }
+  }
+
+  useEffect(() => {
+    if (removed) removedNotice.current?.focus();
+  }, [removed]);
+
   async function act(work: () => Promise<unknown>) {
     setBusy(true);
     setFailure(null);
@@ -227,6 +307,24 @@ export function Models() {
       />
 
       <div className="page">
+        {removed && (
+          <div
+            ref={removedNotice}
+            tabIndex={-1}
+            className="notice notice--info removed-notice"
+            role="status"
+          >
+            <span style={{ flex: 1 }}>{removed}</span>
+            <button
+              type="button"
+              className="btn btn--ghost removed-notice__close"
+              aria-label="Dismiss this message"
+              onClick={() => setRemoved(null)}
+            >
+              ×
+            </button>
+          </div>
+        )}
         {failure && (
           <div className="notice notice--danger">
             <ErrorState error={failure} />
@@ -287,6 +385,12 @@ export function Models() {
                           current === model.id ? null : model.id,
                         )
                       }
+                      onSettings={() => openSettings(model.id)}
+                      onDelete={(trigger) => {
+                        setRemoveError(null);
+                        setRemoved(null);
+                        setRemoving({ model, trigger });
+                      }}
                     />
                   ))}
                 </tbody>
@@ -297,6 +401,7 @@ export function Models() {
 
         {selected && (
           <Card
+            className="model-details"
             title="Model details"
             action={
               detail?.state === "loaded" ? (
@@ -379,6 +484,23 @@ export function Models() {
           </Card>
         )}
       </div>
+
+      {removingRow && (
+        <DeleteModelDialog
+          model={removingRow}
+          jobs={jobList}
+          working={removeWorking}
+          error={removeError}
+          onCancel={closeRemoval}
+          onConfirm={(deleteFile) => void confirmRemoval(deleteFile)}
+          onOpenSettings={() => {
+            const id = removingRow.id;
+            setRemoving(null);
+            setRemoveError(null);
+            openSettings(id);
+          }}
+        />
+      )}
     </>
   );
 }
@@ -387,10 +509,14 @@ function ModelRow({
   model,
   selected,
   onSelect,
+  onSettings,
+  onDelete,
 }: {
   model: CatalogRow;
   selected: boolean;
   onSelect: () => void;
+  onSettings: () => void;
+  onDelete: (trigger: HTMLElement | null) => void;
 }) {
   return (
     <tr
@@ -425,8 +551,23 @@ function ModelRow({
           <Pill tone="neutral">Available</Pill>
         )}
       </td>
-      <td style={{ width: 40 }}>
-        <MoreVertical size={16} color="var(--text-faint)" />
+      <td className="row-actions" onClick={(event) => event.stopPropagation()}>
+        <RowActions
+          label={`Actions for ${displayName(model)}`}
+          actions={[
+            {
+              label: "Model settings",
+              icon: <SettingsIcon size={16} />,
+              onSelect: () => onSettings(),
+            },
+            {
+              label: "Delete model",
+              icon: <Trash2 size={16} />,
+              danger: true,
+              onSelect: (trigger) => onDelete(trigger),
+            },
+          ]}
+        />
       </td>
     </tr>
   );

@@ -3729,3 +3729,31 @@ master verified after each merge:
 Open: #84 (a refused Router URL is echoed with its credentials). The
 remaining advisories are build- and test-only, plus rustls-webpki 0.103.16
 (RUSTSEC-2026-0382). No release has been cut.
+
+## Model actions menu and Delete model (2026-12-13, PR #86, branch `feat/model-storage-location`)
+
+The ⋮ at the end of an installed model's row opens **Model settings** (the
+existing detail card, with its alias editor and load controls) and **Delete
+model** (a confirmation that says what happens to the file).
+
+- **Rules, one place each.** `frontend/src/screens/models/removal.ts` (unit
+  tested) decides the dialog's words from the row's `source`: `link`/`manifest`
+  → the file is deleted; `import` or no `source` → only the entry is removed.
+  Deleting an imported file is not offered: the gateway refuses it by design
+  (`InstalledModel::is_ours_to_delete`), and an HTTP endpoint that deletes any
+  file a key-holder names would widen what a remote key can do.
+- **Gateway.** `ModelManager::remove` now takes the model-operation lock
+  (refuses during a load, download or import), restores the record when the
+  catalog save fails or the file delete fails (`model_file_not_deleted`), and
+  keeps a file another record names. The response adds `file` and `path`.
+  Authorization is unchanged (`authorize` + the cross-origin write guard);
+  `proxy_auth.rs` now also proves no relayed shape deletes a model without a key.
+- **Loaded models.** Still refused with `model_in_use`. The dialog says to unload
+  in Model settings and links there; it never unloads.
+- **Desktop e2e.** `render.yml` job *desktop model actions*
+  (`scripts/render-desktop-model-actions.sh`, `e2e/desktop-model-actions.mjs`):
+  real downloads from a controlled host and a real import, then every removal
+  through the panel, with the catalog and files checked each time. The loaded
+  state is simulated (no engine on the runner). The failure is real: a
+  read-only models directory. Screens are in the `desktop-model-action-screens`
+  artifact.

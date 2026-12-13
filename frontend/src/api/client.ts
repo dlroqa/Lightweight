@@ -29,6 +29,7 @@ import type {
   ApiKeyLimit,
   ModelDetail,
   PinnedModel,
+  RemovalReport,
   CatalogRow,
   Remedy,
   RequestRoster,
@@ -225,7 +226,7 @@ export const api = {
       method: "POST",
     }),
   removeModel: (id: string, deleteFile: boolean) =>
-    request<{ removed: string; file_deleted: boolean }>(
+    request<RemovalReport>(
       `/api/v1/models/${encodeURIComponent(id)}?delete_file=${deleteFile}`,
       { method: "DELETE" },
     ),

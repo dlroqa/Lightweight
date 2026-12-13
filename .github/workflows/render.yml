@@ -261,3 +261,57 @@ jobs:
           path: e2e/desktop-real-downloads/
           if-no-files-found: error
           retention-days: 14
+
+  # The Models table's row actions menu and delete confirmation, in the real
+  # desktop app against its own Gateway. Models are downloaded by that Gateway
+  # from a host this run controls (and one is imported); each removal goes
+  # through the panel's menu and dialog to the real DELETE endpoint, and the
+  # catalog and the files on disk are checked after each: cancel, a running
+  # download, a loaded model (simulated: no engine on this runner), a real
+  # failure (a read-only models directory), an imported file kept, a
+  # downloaded file deleted, and nothing else touched. Light and dark
+  # screenshots of the menu and every dialog state.
+  desktop-model-actions:
+    name: desktop model actions
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the pinned toolchain
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: render-desktop
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            apps/desktop/package-lock.json
+            e2e/package-lock.json
+
+      - run: npm ci --prefix frontend
+      - run: npm ci --prefix apps/desktop
+      - run: npm ci --prefix e2e
+
+      - name: Remove models through the desktop app
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          xvfb-run --auto-servernum bash ./scripts/render-desktop-model-actions.sh
+
+      - name: Upload the model action screens
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-model-action-screens
+          path: e2e/desktop-model-actions/
+          if-no-files-found: error
+          retention-days: 14

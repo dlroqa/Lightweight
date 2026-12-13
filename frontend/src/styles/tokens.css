@@ -33,6 +33,11 @@
   --shadow-sm: 0 1px 2px rgba(15, 42, 88, 0.04);
   --shadow: 0 4px 16px rgba(15, 42, 88, 0.06);
   --shadow-lg: 0 8px 32px rgba(15, 42, 88, 0.09);
+  /* Floating layers (the row actions menu, confirmation dialogs): an opaque
+     surface needs an edge that shows on the white page, and the page behind a
+     dialog is dimmed so the dialog is the only thing that reads as active. */
+  --popover-border: rgba(15, 42, 88, 0.14);
+  --scrim: rgba(15, 23, 42, 0.38);
 
   /* --- text -------------------------------------------------------------- */
   --text: #0f172a;
@@ -114,6 +119,8 @@
     --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
     --shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
     --shadow-lg: 0 8px 32px rgba(0, 0, 0, 0.45);
+    --popover-border: rgba(148, 163, 184, 0.24);
+    --scrim: rgba(2, 6, 23, 0.62);
 
     --text: #f1f5f9;
     --text-soft: #cbd5e1;
@@ -164,6 +171,8 @@
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
   --shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
   --shadow-lg: 0 8px 32px rgba(0, 0, 0, 0.45);
+  --popover-border: rgba(148, 163, 184, 0.24);
+  --scrim: rgba(2, 6, 23, 0.62);
 
   --text: #f1f5f9;
   --text-soft: #cbd5e1;
