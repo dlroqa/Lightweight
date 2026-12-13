@@ -1006,6 +1006,12 @@ async function importScenario({ app, page, fixture, theme, T, row, pill, newJob,
   await page.locator("#alias-edit").fill(renamed);
   await page.locator("#alias-edit").press("Enter");
   check(await waitFor(T("the alias is renamed later"), async () => (await models()).some((m) => m.path === pickedReal && m.alias === renamed) || "not yet"), T("an alias can be changed after the model is added"));
+  // Close the detail the way a fresh visit would: reload the page. (Its card
+  // lengthens the page, and a row then scrolled under the sticky top bar
+  // cannot be clicked.) Dismissed rows are kept in session storage.
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.getByText("Models", { exact: true }).first().waitFor({ timeout: TIMEOUT });
+  check(await waitFor(T("the renamed alias is shown after a reload"), async () => (await page.locator("tbody tr:not(.pending-row)", { hasText: renamed }).count()) === 1 || "not shown"), T("the Models table shows the new alias"));
 
   // A file named .gguf that is not GGUF: still refused by the Gateway.
   const countBefore = (await models()).length;
