@@ -4,6 +4,51 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **A model storage location.** Models → *Add a model* now ends with a
+  *Model storage location* field: an absolute directory on the gateway's
+  machine, such as a dedicated disk or a mounted volume, where future pinned
+  and direct-link downloads are saved, with their partial files beside them so
+  cancel and resume keep working. It is also available as
+  `hermes config storage [set <dir>|reset]` and
+  `GET/PUT /api/v1/gateway/storage`. Changing it moves nothing: installed and
+  imported models stay where they are, and a download in progress keeps its
+  destination. The directory must already exist and be writable. Free space is
+  checked for each download against its size, when known in advance or from
+  the response, counting any partial file already on disk. A disk that fills
+  mid-transfer is reported as such, with the partial file kept for resume. A
+  missing, unwritable or full directory is reported by name and never replaced
+  by the default. Only the gateway's own machine may change it, as with the bind
+  configuration. **Browse** is offered only when the desktop window shares the
+  gateway's filesystem. See `docs/MODEL_STORAGE.md`.
+
+- **Browse for a file to import.** In the desktop app, *Import a file already
+  on this machine* has a **Browse** button: a native file picker filtered to
+  `.gguf` that fills in the file's absolute path. It is offered only when the
+  window shares the gateway's filesystem; elsewhere the path is typed and the
+  page says it is on the gateway's machine. The file is still registered and
+  hashed where it lies, never copied.
+
+### Changed
+
+- **Add a model is reorganised.** The card now opens with the shared
+  *Alias (optional)* field, then *Direct .gguf link* and *Import a file already
+  on this machine* side by side, then the model storage location. The four
+  pinned model recommendations are no longer listed there; they are still
+  available with `hermes models available` / `hermes models add <id>` and
+  through `GET /api/v1/catalog` and `POST /api/v1/models/download`.
+
+### Fixed
+
+- **A finished download could overwrite a file it did not own.** A download
+  was renamed over any file already holding its name in the models directory.
+  It now claims the name atomically and steps around a file the catalog does
+  not record for that model (`name-2.gguf`, ...); only the model's own earlier
+  file is replaced when it is downloaded again. A link whose last segment is a
+  hidden name, contains characters Windows reserves (such as `:`), or is a
+  Windows device name (`CON`, `NUL`, ...) is saved as `model.gguf`.
+
 ## [0.9.0] - 2026-12-12
 
 This release fixes a **high-severity authorization bypass in `--behind-proxy`**
@@ -30,23 +75,6 @@ the README's Cloudflare Tunnel section.
 reviewed separately and will come in a later release.
 
 ### Added
-
-- **A model storage location.** Models → *Add a model* now ends with a
-  *Model storage location* field: an absolute directory on the gateway's
-  machine, such as a dedicated disk or a mounted volume, where future pinned
-  and direct-link downloads are saved, with their partial files beside them so
-  cancel and resume keep working. It is also available as
-  `hermes config storage [set <dir>|reset]` and
-  `GET/PUT /api/v1/gateway/storage`. Changing it moves nothing: installed and
-  imported models stay where they are, and a download in progress keeps its
-  destination. The directory must already exist and be writable. Free space is
-  checked for each download against its size, when known in advance or from
-  the response, counting any partial file already on disk. A disk that fills
-  mid-transfer is reported as such, with the partial file kept for resume. A
-  missing, unwritable or full directory is reported by name and never replaced
-  by the default. Only the gateway's own machine may change it, as with the bind
-  configuration. **Browse** is offered only when the desktop window shares the
-  gateway's filesystem. See `docs/MODEL_STORAGE.md`.
 
 - **Download progress in the Models table.** A model being downloaded or
   imported now appears in the Models table at once, as a row of its own, with
@@ -75,13 +103,6 @@ reviewed separately and will come in a later release.
 
 ### Fixed
 
-- **A finished download could overwrite a file it did not own.** A download
-  was renamed over any file already holding its name in the models directory.
-  It now claims the name atomically and steps around a file the catalog does
-  not record for that model (`name-2.gguf`, ...); only the model's own earlier
-  file is replaced when it is downloaded again. A link whose last segment is a
-  hidden name, contains characters Windows reserves (such as `:`), or is a
-  Windows device name (`CON`, `NUL`, ...) is saved as `model.gguf`.
 - **A stalled download could not be cancelled.** Cancel was only noticed when
   the next chunk arrived, so a host that stopped sending, or never answered,
   held the job in Cancelling indefinitely. The wait for the response and for

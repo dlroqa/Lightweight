@@ -65,6 +65,9 @@ const TIMEOUT = Number(process.env.RENDER_SETTLE_MS ?? 30000);
 // Where the chosen storage directories are made: outside the app's data
 // directory, as a mounted drive would be.
 const STORAGE_ROOT = process.env.STORAGE_ROOT ?? tmpdir();
+// A directory on a small, really full-able filesystem (a 1 MiB tmpfs the CI
+// script mounts). Unset: the disk-full step is skipped and says so.
+const DISKFULL_DIR = process.env.DISKFULL_DIR ?? "";
 
 // A stand-in for a token in a link's query string. It must never reach the
 // job list, the catalog, the panel or a log.
@@ -174,7 +177,7 @@ async function main() {
   const log = createWriteStream(join(OUT_DIR, "desktop-real-downloads.log"));
   const env = { ...process.env };
   delete env.ELECTRON_RUN_AS_NODE;
-  for (const own of ["ELECTRON_BIN", "APP_DIR", "GATEWAY_PORT", "OUT_DIR", "CERT_DIR", "FIXTURE", "STORAGE_ROOT"]) delete env[own];
+  for (const own of ["ELECTRON_BIN", "APP_DIR", "GATEWAY_PORT", "OUT_DIR", "CERT_DIR", "FIXTURE", "STORAGE_ROOT", "DISKFULL_DIR"]) delete env[own];
 
   console.log("== desktop: real downloads from a controlled https host ==");
   const app = await electron.launch({ executablePath: ELECTRON_BIN, args: [APP_DIR], env, timeout: TIMEOUT * 2 });
@@ -521,6 +524,8 @@ async function scenario({ app, page, host, untrusted, at, hostPort, untrustedPor
   const resumedModel = (await job(resumeId)).status.model;
   const resumed = (await models()).find((model) => model.id === resumedModel);
   check(resumed?.sha256 === digest && resumed?.verified === true, T("the resumed file passes the digest check"));
+  // The alias given to the first download is not carried into later ones.
+  check(resumed && (resumed.alias ?? null) === null, T(`a download started with no alias gets none (${resumed?.alias})`));
   const reports = (observed.api[resumeId] ?? []).filter((s) => s.startsWith("downloading "));
   const lowest = Math.min(...reports.map((s) => Number(s.split(" ")[1].split("/")[0])));
   check(reports.length === 0 || lowest >= kept, T(`the resumed job never reported fewer bytes than were kept (lowest ${lowest})`));
@@ -605,6 +610,13 @@ async function scenario({ app, page, host, untrusted, at, hostPort, untrustedPor
 
   // --- 9. importing a file already on this machine ---------------------------
   await importScenario({ app, page, fixture, theme, T, row, pill, newJob, settledAs, dismiss });
+
+  // --- 10. a really full disk (CI only: a tiny tmpfs the script mounts) -----
+  if (DISKFULL_DIR && theme === "light") {
+    await diskFullScenario({ page, host, at, hostPort, T, row, pill, startFromPanel, newJob, settledAs, dismiss });
+  } else if (theme === "light") {
+    console.log("  NOT RUN: the real disk-full step (DISKFULL_DIR is not set; the CI script mounts a tmpfs for it)");
+  }
 
   check((await page.locator("tr.pending-row").count()) === 0, T("every outcome is settled and put away"));
   await shoot("final");
@@ -893,6 +905,11 @@ async function importScenario({ app, page, fixture, theme, T, row, pill, newJob,
   });
   check(placement.right === true, T(`Browse sits to the right of the import field (${JSON.stringify(placement)})`));
   check(placement.below === true, T("Import stays below the field"));
+  const stack = await page.evaluate(() => {
+    const top = (selector) => document.querySelector(selector)?.getBoundingClientRect().top ?? NaN;
+    return { heading: top("section.add-model .card__title"), alias: top("#model-alias"), link: top("#model-url"), path: top("#model-path"), storage: top("#storage-path") };
+  });
+  check(stack.heading < stack.alias && stack.alias < stack.link && Math.abs(stack.link - stack.path) < 2 && stack.path < stack.storage, T(`heading, alias, then link and import side by side, then storage (${JSON.stringify(stack)})`));
 
   // Cancel: the field keeps what was typed.
   await pathField.fill("/keep/this/model.gguf");
@@ -951,19 +968,45 @@ async function importScenario({ app, page, fixture, theme, T, row, pill, newJob,
   check(pickedModel?.sha256 === (await sha256Of(picked)), T("it is hashed in place"));
   check(await exists(picked), T("the original file is still there"));
   check(!(await walk(storageBefore ?? HOME).catch(() => [])).some((p) => p.endsWith(`picked-${theme}.gguf`)), T("nothing is copied into the storage location"));
+  check(pickedModel?.alias === `e2e-import-${theme}`, T(`an import started with an alias carries it (${pickedModel?.alias})`));
   if (pickedId !== null && (await row(pickedId).count())) await dismiss(pickedId).catch(() => {});
 
-  // Typed by hand: the same import, no picker involved.
+  // Typed by hand: the same import, no picker involved, and no alias. The
+  // form opens empty, so the alias just used cannot ride along.
   await addForm(page, true);
+  check((await page.locator("#model-alias").inputValue()) === "", T("the alias field is empty for the next model"));
   await pathField.fill(typed);
   await form.getByRole("button", { name: "Import", exact: true }).click();
   await page.locator("#model-url").waitFor({ state: "detached", timeout: TIMEOUT });
   const typedId = await newJob(`typed-${theme}.gguf`);
   check(await waitFor(T("the typed import finishes"), settledAs(typedId, "succeeded")), T("a typed path is imported"));
   const typedReal = await realpath(typed);
-  check((await models()).some((m) => m.path === typedReal), T("the typed file is registered where it lies"));
+  const typedModel = (await models()).find((m) => m.path === typedReal);
+  check(!!typedModel, T("the typed file is registered where it lies"));
+  check(typedModel && (typedModel.alias ?? null) === null, T(`an import started with no alias gets none (${typedModel?.alias})`));
   check((await dialogCalls(app)).length === 0, T("a typed import never opens the picker"));
   if (typedId !== null && (await row(typedId).count())) await dismiss(typedId).catch(() => {});
+
+  // An alias that is already taken is refused before any job starts, in the
+  // form, and the form keeps what was typed so it can be corrected.
+  const jobsBefore = (await jobs()).length;
+  await addForm(page, true);
+  await page.locator("#model-alias").fill(`e2e-import-${theme}`);
+  await pathField.fill(notGguf);
+  await form.getByRole("button", { name: "Import", exact: true }).click();
+  check(await waitFor(T("a taken alias is refused in the form"), async () => (await form.locator(".notice--danger").count()) === 1 || "no error"), T("an alias already in use is refused before the import starts"));
+  check((await jobs()).length === jobsBefore, T("and no job is started"));
+  check((await page.locator("#model-alias").inputValue()) === `e2e-import-${theme}`, T("the form keeps the alias so it can be corrected"));
+  await addForm(page, false);
+
+  // Set or change it later: the model's own alias editor renames it.
+  const renamed = `e2e-renamed-${theme}`;
+  await page.locator("tbody tr:not(.pending-row)", { hasText: `e2e-import-${theme}` }).first().click();
+  await page.locator("#alias-edit").waitFor({ timeout: TIMEOUT });
+  await page.locator("#alias-edit").fill(renamed);
+  await page.locator("#alias-edit").press("Enter");
+  check(await waitFor(T("the alias is renamed later"), async () => (await models()).some((m) => m.path === pickedReal && m.alias === renamed) || "not yet"), T("an alias can be changed after the model is added"));
+  await page.locator("tbody tr:not(.pending-row)", { hasText: renamed }).first().click();
 
   // A file named .gguf that is not GGUF: still refused by the Gateway.
   const countBefore = (await models()).length;
@@ -1000,6 +1043,64 @@ async function importScenario({ app, page, fixture, theme, T, row, pill, newJob,
   await page.unroute("**/api/v1/gateway/storage");
   await addForm(page, false);
   // The imported files stay: the catalog now records them where they lie.
+}
+
+/**
+ * Downloads into a directory on a filesystem that really fills up: a 1 MiB
+ * tmpfs, and a 4 MiB file. Nothing about the disk is simulated: the Gateway
+ * reads the real free space and the kernel returns a real ENOSPC.
+ *
+ * - Size known from Content-Length: refused before a byte is written, by name,
+ *   with what is free and what is needed.
+ * - Size unknown (chunked): the transfer runs until the disk is full, the job
+ *   fails as "the disk filled up", the partial file is kept for a resume, and
+ *   nothing is written anywhere else (no silent fallback to the default).
+ */
+async function diskFullScenario({ page, host, at, hostPort, T, row, pill, startFromPanel, newJob, settledAs, dismiss }) {
+  console.log("  -- a really full disk --");
+  const payload = randomBytes(4 * 1024 * 1024);
+  const saved = await putStorage(DISKFULL_DIR);
+  check(saved.status === 200 && saved.json?.effective === DISKFULL_DIR, T(`the small volume is accepted as the storage location (${saved.status})`));
+  const free = saved.json?.available_bytes;
+  check(typeof free === "number" && free < payload.length, T(`it has less free space than the download needs (${free} < ${payload.length})`));
+  const before = (await walk(HOME)).length;
+
+  // Known size: refused before writing.
+  host.route("/m/full-known.gguf", payload);
+  await startFromPanel({ url: at(hostPort, "/m/full-known.gguf") });
+  const knownId = await newJob("full-known.gguf");
+  check(await waitFor(T("the known-size download fails"), settledAs(knownId, "failed")), T("a download larger than the free space fails"));
+  const knownError = (await job(knownId)).status?.error;
+  check(knownError?.code === "storage_insufficient_space", T(`as storage_insufficient_space (${knownError?.code}: ${knownError?.message})`));
+  check(String(knownError?.message ?? "").includes(DISKFULL_DIR), T("naming the directory"));
+  const knownPartial = join(DISKFULL_DIR, ".lightweight-partial", "full-known.gguf.part");
+  const knownBytes = (await stat(knownPartial).catch(() => null))?.size ?? 0;
+  check(knownBytes === 0, T(`no byte of it was written (${knownBytes})`));
+  await waitFor(T("its row says Failed"), async () => (await pill(knownId, "Failed").count()) === 1);
+  await row(knownId).scrollIntoViewIfNeeded();
+  await page.screenshot({ path: join(OUT_DIR, "storage-full-known-light.png") });
+  await dismiss(knownId);
+
+  // Unknown size: the disk really fills.
+  host.route("/m/full-unknown.gguf", payload, { chunked: true });
+  await startFromPanel({ url: at(hostPort, "/m/full-unknown.gguf") });
+  const unknownId = await newJob("full-unknown.gguf");
+  check(await waitFor(T("the unknown-size download fails"), settledAs(unknownId, "failed"), TIMEOUT * 2), T("a download that fills the disk fails"));
+  const unknownError = (await job(unknownId)).status?.error;
+  check(unknownError?.code === "storage_disk_full", T(`as storage_disk_full (${unknownError?.code}: ${unknownError?.message})`));
+  const partial = join(DISKFULL_DIR, ".lightweight-partial", "full-unknown.gguf.part");
+  const kept = (await stat(partial).catch(() => null))?.size ?? 0;
+  check(kept > 0 && kept < payload.length, T(`the partial file is kept on the full volume for a resume (${kept} bytes)`));
+  check((await walk(HOME)).filter((p) => p.includes("full-")).length === 0, T("nothing fell back to the default location"));
+  check((await walk(HOME)).length >= before, T("the default location is untouched"));
+  await waitFor(T("its row says Failed"), async () => (await pill(unknownId, "Failed").count()) === 1);
+  await row(unknownId).scrollIntoViewIfNeeded();
+  await page.screenshot({ path: join(OUT_DIR, "storage-full-unknown-light.png") });
+  await dismiss(unknownId);
+
+  await rm(join(DISKFULL_DIR, ".lightweight-partial"), { recursive: true, force: true });
+  const reset = await putStorage(null);
+  check(reset.status === 200 && reset.json?.custom === null, T("the default location is restored"));
 }
 
 /** Resize the Gateway's own window (the main window). */

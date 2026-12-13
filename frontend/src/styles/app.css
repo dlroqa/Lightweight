@@ -947,7 +947,7 @@ textarea {
   color: var(--text-faint);
 }
 
-/* --- Models: Add a model — a direct link and an import, side by side ----- */
+/* --- Models: Add a model — the alias, then a link and an import side by side */
 /* Two columns while each has room for a usable field, one column below
    that (the 960x640 minimum window), so nothing is clipped or scrolls
    sideways. */
@@ -997,12 +997,33 @@ textarea {
   overflow-wrap: anywhere;
 }
 
-.add-model__alias {
-  margin-top: var(--space-4, 16px);
-  max-width: 420px;
+/* As in the mockup: a heading the size of a section, and labels in the
+   text colour, semibold, matching the storage location's label. */
+.add-model .card__title {
+  font-size: 20px;
+  font-weight: 700;
 }
 
-.add-model__alias .card__note {
+.add-model .field__label {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+/* The shared alias, above both ways in: its field is as wide as the link
+   column beside the import (the same 24px gutter), and full width once the
+   columns stack; its help text runs the width of the card. */
+.add-model__alias {
+  margin-bottom: 22px;
+  min-width: 0;
+}
+
+.add-model__alias .input {
+  width: 100%;
+  max-width: max(min(100%, 300px), calc((100% - 24px) / 2));
+}
+
+.add-model__alias-help {
   margin-top: 6px;
 }
 

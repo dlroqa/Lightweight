@@ -200,9 +200,14 @@ async function main() {
       }
       const order = await storagePage.evaluate(() => {
         const top = (selector) => document.querySelector(selector)?.getBoundingClientRect().top ?? NaN;
-        return { link: top("#model-url"), path: top("#model-path"), storage: top("#storage-path") };
+        return { heading: top("section.add-model .card__title"), alias: top("#model-alias"), link: top("#model-url"), path: top("#model-path"), storage: top("#storage-path") };
       });
+      if (!(order.heading < order.alias && order.alias < order.link)) fail(`the heading and the shared alias are not above the link and import (${JSON.stringify(order)})`);
       if (!(Math.abs(order.link - order.path) < 2 && order.storage > order.path)) fail(`the link and import are not side by side above the storage location (${JSON.stringify(order)})`);
+      if ((await card.locator(".card__title").innerText()).trim() !== "Add a model") fail("the card is not headed “Add a model”");
+      if ((await storagePage.locator("#model-alias").getAttribute("placeholder")) !== "e.g. Coder") fail("the alias placeholder is not “e.g. Coder”");
+      const aliasHelp = (await storagePage.locator("#model-alias-help").innerText()).replace(/\s+/g, " ").trim();
+      if (aliasHelp !== "The short model name exposed to Lightagent and API clients. Applies to whichever model you add next; you can set or change it later.") fail(`the alias help text changed (“${aliasHelp}”)`);
       const note = await storagePage.locator("#model-path-help").innerText();
       if (!/Enter the full path of a \.gguf file on this machine\./.test(note)) fail(`the import note does not say where the path is (“${note}”)`);
       if (!/registered where it lies and hashed in place; it is not\s+copied/.test(note)) fail("the import note no longer says the file is not copied");

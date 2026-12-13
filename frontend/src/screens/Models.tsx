@@ -1038,7 +1038,7 @@ function AddModel({ onDone }: { onDone: () => void }) {
   }
 
   return (
-    <Card className="add-model">
+    <Card className="add-model" title="Add a model">
       {failure && (
         <div className="notice notice--danger" role="alert">
           {failure}
@@ -1049,6 +1049,25 @@ function AddModel({ onDone }: { onDone: () => void }) {
           {started}
         </div>
       )}
+
+      <div className="field add-model__alias">
+        <label className="field__label" htmlFor="model-alias">
+          Alias (optional)
+        </label>
+        <input
+          id="model-alias"
+          className="input add-model__input"
+          placeholder="e.g. Coder"
+          maxLength={64}
+          value={alias}
+          onChange={(event) => setAlias(event.target.value)}
+          aria-describedby="model-alias-help"
+        />
+        <div id="model-alias-help" className="card__note add-model__alias-help">
+          The short model name exposed to Lightagent and API clients. Applies to
+          whichever model you add next; you can set or change it later.
+        </div>
+      </div>
 
       <div className="add-model__sources">
         <div className="add-model__source">
@@ -1150,25 +1169,6 @@ function AddModel({ onDone }: { onDone: () => void }) {
             copied.
             {pathNote && <> {pathNote}</>}
           </div>
-        </div>
-      </div>
-
-      <div className="field add-model__alias">
-        <label className="field__label" htmlFor="model-alias">
-          Alias (optional)
-        </label>
-        <input
-          id="model-alias"
-          className="input add-model__input"
-          placeholder="e.g. Coder"
-          maxLength={64}
-          value={alias}
-          onChange={(event) => setAlias(event.target.value)}
-          aria-describedby="model-alias-help"
-        />
-        <div id="model-alias-help" className="card__note">
-          The short model name exposed to Lightagent and API clients. Applies to
-          whichever model you add next; you can set or change it later.
         </div>
       </div>
 

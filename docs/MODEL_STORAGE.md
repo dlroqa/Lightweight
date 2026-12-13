@@ -150,6 +150,16 @@ remove inherited write access for other users.
 
 ## Services, containers and sandboxes
 
+- **Desktop app on your own computer:** the gateway runs as you, so any
+  folder you own works: a folder on a second internal disk, or an external
+  drive mounted for your account. Create it first; Lightweight never creates
+  it, so an unplugged drive is reported as missing instead of filling your
+  system disk. Other accounts on the computer can read it if its permissions
+  allow, as with any folder.
+- **Servers and mounted volumes:** mount the volume persistently (`/etc/fstab`
+  or a systemd mount unit) before the gateway starts, give it to the gateway's
+  account as above, and set the path on the server (`hermes config storage set`
+  over SSH, or the panel over an SSH tunnel to its loopback address).
 - **systemd:** the directory must be writable under the unit's sandboxing, e.g.
   `ReadWritePaths=/mnt/model-storage` when `ProtectSystem=strict` is used. Order
   the unit after the mount (`RequiresMountsFor=/mnt/model-storage`) so a

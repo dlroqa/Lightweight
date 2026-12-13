@@ -246,7 +246,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y xvfb
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-          xvfb-run --auto-servernum bash ./scripts/render-desktop-real-downloads.sh
+          # A 1 MiB tmpfs is mounted for a real disk-full download.
+          REAL_DISK_FULL=1 xvfb-run --auto-servernum bash ./scripts/render-desktop-real-downloads.sh
 
       # Always: the screenshots of every state, the app's log and observed.json
       # (each request the host served and every stage the job API and the table
