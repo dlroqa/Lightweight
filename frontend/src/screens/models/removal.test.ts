@@ -106,6 +106,17 @@ describe("deleting an imported original from another computer", () => {
     assert.match(removalPlan(imported, [], "delete", here).consequences.join(" "), /only be deleted on the computer running the Gateway/);
     assert.doesNotMatch(removalPlan(base, [], "delete", here).consequences.join(" "), /computer running the Gateway/);
   });
+  it("says a network address, a tunnel or a proxy counts as another computer, whatever the key", () => {
+    const said = removalPlan(imported, [], "delete", here).consequences.join(" ");
+    assert.match(said, /network \(LAN\) address/);
+    assert.match(said, /tunnel or proxy/);
+    assert.match(said, /whatever key is used/);
+  });
+  it("tells a page elsewhere how to delete it on the Gateway's computer, headless included", () => {
+    assert.match(IMPORTED_LOCAL_ONLY, /hermes models remove <id> --delete/);
+    assert.match(IMPORTED_LOCAL_ONLY, /SSH/);
+    assert.match(IMPORTED_LOCAL_ONLY, /tunnel or proxy/);
+  });
   it("from a page on this computer, nothing is blocked", () => {
     assert.equal(removalPlan(imported, [], "delete", here).blocked, null);
     assert.equal(removalPlan(imported, []).blocked, null, "the default is the desktop app's case");

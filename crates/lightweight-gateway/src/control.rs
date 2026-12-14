@@ -582,9 +582,10 @@ pub async fn remove(
         expected_path: query.expected_path.as_deref(),
     };
 
-    let resident = state.catalog.resident().await;
+    // The loaded model is read under the operation lock, not here: a load
+    // finishing between a read here and the lock would otherwise go unseen.
     match manager
-        .remove(&id, request, resident.as_ref().map(|m| &m.id))
+        .remove_unless_resident(&id, request, &state.catalog)
         .await
     {
         // What is reported is what the removal actually did, not the same

@@ -1028,6 +1028,196 @@ mod tests {
         assert!(on_disk(&store).is_empty());
     }
 
+    #[test]
+    fn a_hard_link_elsewhere_survives_with_its_content_and_only_the_models_name_goes() {
+        // A file with a second name — a backup made with `ln`, a deduplicating
+        // tool — is one file with two names. Deleting the model removes the
+        // model's name only: the other name, outside the model's folder, still
+        // reaches the same bytes. Disk space is not freed until the last name
+        // goes; that is the filesystem's rule, documented, not hidden.
+        let temp = TempDir::new("hard-link");
+        let (mut store, file) = model_in(&temp.0, "models");
+        let backup_dir = temp.0.join("backup");
+        std::fs::create_dir(&backup_dir).expect("backup dir");
+        let backup = backup_dir.join("kept.gguf");
+        std::fs::hard_link(&file, &backup).expect("hard link");
+        let neighbour = temp.0.join("models").join("notes.txt");
+        std::fs::write(&neighbour, b"keep me").expect("neighbour");
+
+        let removal = remove(&mut store, "m", DELETE_CONFIRMED, None).expect("remove");
+        assert_eq!(removal.file, RemovedFile::Deleted);
+        assert!(!file.exists(), "the model's own name is still there");
+        assert_eq!(
+            std::fs::read(&backup).expect("the other name survives"),
+            b"0123456789"
+        );
+        assert_eq!(std::fs::read(&neighbour).expect("neighbour"), b"keep me");
+        assert!(on_disk(&store).is_empty());
+    }
+
+    #[test]
+    fn a_deletion_interrupted_before_the_catalog_was_saved_is_finished_by_a_retry() {
+        // The process stops after the unlink and before the save: on the next
+        // start the catalog, read from disk, still names the file, which is
+        // gone. That is the one inconsistency the order allows, and it is the
+        // safe one — no file outlives its record. The model shows as missing,
+        // and deleting it again removes the entry and touches nothing else.
+        let temp = TempDir::new("interrupted");
+        let (store, file) = model_in(&temp.0, "models");
+        let neighbour = temp.0.join("models").join("other.gguf");
+        std::fs::write(&neighbour, SOMEONE_ELSES).expect("neighbour");
+        let catalog_path = store.path().to_path_buf();
+        drop(store);
+        std::fs::remove_file(&file).expect("the unlink that happened");
+
+        let mut restarted = CatalogStore::open(&catalog_path).expect("reopen after restart");
+        let model = restarted.get("m").cloned().expect("the record survived");
+        assert_eq!(
+            inspect(&restarted, &model).expect("inspect"),
+            FileState::Missing
+        );
+        let removal = remove(&mut restarted, "m", DELETE_CONFIRMED, None).expect("retry");
+        assert_eq!(removal.file, RemovedFile::AlreadyMissing);
+        assert!(on_disk(&restarted).is_empty());
+        assert_eq!(std::fs::read(&neighbour).expect("neighbour"), SOMEONE_ELSES);
+
+        // From another machine the retry of an imported model is refused like
+        // any other imported deletion; removing it from the list finishes it.
+        let (store, file) = model_in(&temp.0, "models-2");
+        let catalog_path = store.path().to_path_buf();
+        drop(store);
+        std::fs::remove_file(&file).expect("the unlink that happened");
+        let mut restarted = CatalogStore::open(&catalog_path).expect("reopen");
+        let err = remove(&mut restarted, "m", REMOTE_CONFIRMED, None).expect_err("remote");
+        assert_eq!(err.code(), "imported_file_local_only");
+        let removal = remove(
+            &mut restarted,
+            "m",
+            RemovalRequest {
+                origin: Origin::Remote,
+                ..KEEP
+            },
+            None,
+        )
+        .expect("list-only");
+        assert_eq!(removal.file, RemovedFile::Kept);
+        assert!(on_disk(&restarted).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_searched_is_refused_and_nothing_changes() {
+        // A share mounted without permission to look inside, or a folder whose
+        // owner locked it: the file cannot even be examined, so nothing is
+        // deleted and the record stays — never "already missing".
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempDir::new("unsearchable");
+        let (mut store, file) = model_in(&temp.0, "models");
+        let models = temp.0.join("models");
+        std::fs::set_permissions(&models, std::fs::Permissions::from_mode(0o000))
+            .expect("lock the folder");
+        if std::fs::symlink_metadata(&file).is_ok() {
+            std::fs::set_permissions(&models, std::fs::Permissions::from_mode(0o755))
+                .expect("restore");
+            eprintln!("SKIPPED: this process is not bound by file permissions");
+            return;
+        }
+        let err = remove(&mut store, "m", DELETE_CONFIRMED, None).expect_err("refused");
+        std::fs::set_permissions(&models, std::fs::Permissions::from_mode(0o755)).expect("restore");
+        assert_eq!(err.code(), "model_file_not_deleted", "{err}");
+        assert_eq!(std::fs::read(&file).expect("intact"), b"0123456789");
+        assert_eq!(on_disk(&store), vec!["m".to_owned()]);
+    }
+
+    /// Make `link` a directory junction to `target`. Junctions need no
+    /// privilege, unlike symbolic links, which is why an attacker would use one.
+    #[cfg(windows)]
+    fn junction(link: &Path, target: &Path) {
+        // `cmd` does not take the `\\?\` form `canonicalize` returns.
+        let plain = |path: &Path| -> String {
+            let text = path.to_string_lossy().into_owned();
+            match text.strip_prefix(r"\\?\") {
+                Some(rest) => rest.to_owned(),
+                None => text.clone(),
+            }
+        };
+        let status = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(plain(link))
+            .arg(plain(target))
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("run mklink");
+        assert!(status.success(), "mklink /J failed");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_swapped_for_a_junction_after_the_check_is_refused_and_its_target_survives() {
+        // The Windows form of the link attack: the model's folder becomes a
+        // junction to a folder holding a different file of the same name and
+        // size. The delete is made on a handle whose identity is compared with
+        // the file that was checked, so the junction's target is never touched.
+        let temp = TempDir::new("race-junction");
+        let (mut store, file) = model_in(&temp.0, "models");
+        let victim = temp.0.join("victim");
+        std::fs::create_dir(&victim).expect("victim folder");
+        std::fs::write(victim.join("m.gguf"), SOMEONE_ELSES).expect("victim file");
+        let moved = temp.0.join("models-moved");
+        let err = remove_with(&mut store, "m", DELETE_CONFIRMED, None, || {
+            std::fs::rename(temp.0.join("models"), &moved).expect("move");
+            junction(&temp.0.join("models"), &victim);
+        })
+        .expect_err("refused");
+        assert_eq!(err.code(), "model_file_replaced", "{err}");
+        assert_eq!(
+            std::fs::read(victim.join("m.gguf")).expect("victim survives"),
+            SOMEONE_ELSES
+        );
+        assert_eq!(
+            std::fs::read(moved.join("m.gguf")).expect("the checked file survives"),
+            b"0123456789"
+        );
+        assert_eq!(
+            std::fs::read(&file).expect("the path reaches the victim"),
+            SOMEONE_ELSES
+        );
+        assert_eq!(on_disk(&store), vec!["m".to_owned()]);
+        // Remove the junction itself (not its target) before cleanup.
+        std::fs::remove_dir(temp.0.join("models")).expect("remove the junction");
+        assert!(victim.join("m.gguf").is_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_another_program_holds_without_delete_sharing_is_refused_cleanly() {
+        // An engine or a scanner that opened the file without
+        // FILE_SHARE_DELETE: Windows refuses the delete, and the removal says
+        // so with nothing changed — the file, its bytes and its record stay —
+        // and succeeds once the other program lets go.
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_SHARE_READ: u32 = 0x1;
+        let temp = TempDir::new("held-open");
+        let (mut store, file) = model_in(&temp.0, "models");
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&file)
+            .expect("hold the file open");
+
+        let err = remove(&mut store, "m", DELETE_CONFIRMED, None).expect_err("refused");
+        assert_eq!(err.code(), "model_file_not_deleted", "{err}");
+        assert_eq!(std::fs::read(&file).expect("intact"), b"0123456789");
+        assert_eq!(on_disk(&store), vec!["m".to_owned()]);
+
+        drop(held);
+        let removal = remove(&mut store, "m", DELETE_CONFIRMED, None).expect("retry");
+        assert_eq!(removal.file, RemovedFile::Deleted);
+        assert!(!file.exists());
+    }
+
     // --- Where the request came from ---------------------------------------
 
     const REMOTE_CONFIRMED: RemovalRequest<'static> = RemovalRequest {

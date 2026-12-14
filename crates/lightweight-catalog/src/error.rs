@@ -96,7 +96,7 @@ pub enum CatalogError {
     /// than the machine holding it. Nothing was changed. Answered with 403:
     /// the caller is authorized, just not from where it is.
     #[error(
-        "{id} was imported, so {} is the user's own original file, not a copy Lightweight made. Deleting an imported original is only allowed from the machine running the gateway — not from another machine, through a proxy, or with any API key, administrative or not. Nothing was changed. On that machine, use Delete in the Lightweight app or `hermes models remove {id} --delete`; from here, remove it from the list instead, which keeps the file",
+        "{id} was imported, so {} is the user's own original file, not a copy Lightweight made. Deleting an imported original is only allowed for a request made on the machine running the gateway, to its own loopback address — never from another machine, through this machine's network (LAN) address, or relayed by a tunnel or reverse proxy, whatever API key is used, administrative or not. Nothing was changed. On that machine (over SSH, on a server without a screen), use Delete in the Lightweight app or `hermes models remove {id} --delete` (with `--yes --delete-imported-original` where there is no terminal to confirm at); from here, remove it from the list instead, which keeps the file",
         path.display()
     )]
     ImportedFileNeedsLocalRequest { id: String, path: PathBuf },
@@ -158,7 +158,7 @@ pub enum CatalogError {
     /// Neither the file nor its directory is there: most likely a drive that
     /// is not connected.
     #[error(
-        "the folder holding {} is not there (is its drive connected?), so whether the file still exists cannot be known. Nothing was changed",
+        "the folder holding {} is not there (is its drive or network share connected?), so whether the file still exists cannot be known. Nothing was changed. Reconnect it and try again, or remove the model from the list, which never touches the file",
         path.display()
     )]
     ModelFileUnreachable { id: String, path: PathBuf },
@@ -178,7 +178,7 @@ pub enum CatalogError {
     /// The record is kept, now pointing at a missing file; removing the model
     /// again finishes the job.
     #[error(
-        "the file of {id} at {} was deleted, but the catalog could not be saved ({reason}); {id} is still listed, as missing. Remove it again to finish",
+        "the file of {id} at {} was deleted, but the catalog could not be saved ({reason}); {id} is still listed, as missing. Remove it again to finish (deleting it again finds the file already gone and only removes the entry)",
         path.display()
     )]
     ModelFileDeletedCatalogNotSaved {
@@ -328,7 +328,7 @@ impl Actionable for CatalogError {
                 )]
             }
             Self::ImportedFileNeedsLocalRequest { .. } => vec![Remedy::new(
-                "Delete it on the machine running the gateway, or remove it from the list only, keeping the file",
+                "Delete it on the machine running the gateway (over SSH on a server: `hermes models remove <id> --delete`), or remove it from the list only, keeping the file",
                 RemedyAction::OpenSettings {
                     section: SettingsSection::Models,
                 },

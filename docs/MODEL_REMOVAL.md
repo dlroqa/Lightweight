@@ -82,7 +82,8 @@ the confirmation, so a remote caller is told the one thing that would work
 rather than asked for a confirmation that cannot help, and the message says
 what can be done instead: remove the model from the list (which keeps the
 file), from anywhere; or delete it on the Gateway's machine with the desktop
-app or `hermes models remove <id> --delete`.
+app or `hermes models remove <id> --delete` (add `--yes
+--delete-imported-original` where there is no terminal to confirm at).
 
 A file Lightweight downloaded is not affected: an administrative key deletes
 it from anywhere, because it can be downloaded again.
@@ -97,8 +98,50 @@ addresses and moving model storage, so there is one answer to the question:
 | relayed by a tunnel to a Gateway started with `--behind-proxy` (the request carries `CF-Connecting-IP`) | no |
 | forged `CF-Connecting-IP`, `X-Forwarded-For` or local-control headers from another computer | no — not read from a non-loopback peer |
 | a browser on the Gateway's machine using its **LAN address** (e.g. `http://192.0.2.5:…`) | no — the connection is not loopback; use `127.0.0.1` |
-| an SSH port-forward to the Gateway's loopback port | yes — whoever can do that already has a login on the machine |
-| a tunnel on this machine **without** `--behind-proxy` | yes for everything relayed — the same unsupported configuration that makes every relayed request local for keys and bind settings (the Gateway logs a warning) |
+| a loopback request that carries a header a proxy adds (`CF-Connecting-IP`, `X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `Via`, …), with or without `--behind-proxy` | no — it was relayed, so it is not proof of someone at this machine |
+| a loopback request addressed to a name other than `localhost` / an IP address (what a DNS-rebinding web page produces) | no — see [docs/KEY_SCOPES.md](KEY_SCOPES.md#behind-a-proxy) |
+| an SSH port-forward, a VPN or WARP connector, `socat`, or a TCP-mode tunnel that connects to the Gateway's **loopback** port and adds no headers | yes — such a connection is indistinguishable from a program on this machine. Only point one at the loopback port if everyone who can use it may act as a user of this machine; otherwise point it at a non-loopback address of the machine, where it counts as remote |
+
+So an administrative key used from another computer, through this machine's LAN
+address, or through any tunnel or reverse proxy, can still *remove an imported
+model from the list*, and can still delete a *downloaded* model's file, but
+cannot delete an imported original.
+
+#### Headless servers
+
+On a server with no desktop, the same-machine requirement means signing in to
+the server — usually over SSH — and running the CLI there:
+
+```sh
+ssh admin@server
+hermes models remove <id> --delete                                   # asks you to type the name
+hermes models remove <id> --delete --yes --delete-imported-original  # scripts, no terminal
+```
+
+`hermes models remove` talks to the Gateway serving that profile over
+`127.0.0.1`, so the Gateway sees a same-machine request; with no Gateway
+running it edits the catalog file directly. Removing from the list
+(`hermes models remove <id>`, or the panel from anywhere) never needs this.
+
+#### Follow-up proposal: remote deletion of imported originals (not implemented)
+
+The restriction above is deliberate and stays in this release. If operators
+need to delete imported originals remotely, two designs would do it without
+widening what an existing key can do. **Neither is implemented.**
+
+1. **A separate, explicit, off-by-default capability.** A third key property
+   (`delete_imported_originals: true`), settable only from the machine running
+   the Gateway (like every key change), never implied by `admin`, never set on
+   legacy or migrated keys, and shown on the key's row. Every existing key —
+   static, legacy, admin — keeps today's refusal.
+2. **A one-time confirmation issued on the machine.** `hermes models
+   authorize-delete <id>` (run on the machine) prints a short-lived, single-use
+   token bound to the model id, its path and its file identity; a remote
+   administrative request must present it. Someone at the machine still
+   approves each deletion, but need not perform it there.
+
+Both need their own threat model, tests across every origin in the table above,
+and a migration story; they belong in a separate pull request.
 
 ### Success: `200`
 
@@ -139,7 +182,7 @@ Every error has the usual envelope (`error.code`, `error.message`,
 | `model_file_changed` | 400 | The file's size is not the size recorded: whatever is there is not the file the user saw. | No |
 | `model_file_replaced` | 400 | Between the checks and the delete, the file — or a folder on its path — was replaced, removed or swapped for a link, so what is there is no longer what was checked (see [below](#the-race-between-checking-and-deleting)). | No |
 | `model_file_shared` | 400 | Another catalog entry names the same file (by path, or once both are resolved). | No |
-| `model_file_unreachable` | 400 | Neither the file nor its directory is there — most likely a drive that is not connected — so "already deleted" would be a guess. | No |
+| `model_file_unreachable` | 400 | Neither the file nor its directory is there — most likely a drive or network share that is not connected — so "already deleted" would be a guess. Reconnect and retry, or remove from list. | No |
 | `model_file_not_deleted` | 500 | The file is marked read-only (refused before anything changes, on every platform), or the operating system refused the delete: permissions, read-only media, a file held open (Windows). | No |
 | `io_error` | 500 | The catalog could not be saved, on a removal that deleted nothing (list-only, or the file already missing). The entry is kept. | No |
 | `model_file_deleted_catalog_not_saved` | 500 | **Partial.** The file was deleted, then the catalog could not be saved. The entry is kept, now shown as missing. Removing it again finishes the job. | **Yes — the file is gone** |
@@ -179,6 +222,30 @@ So:
   state as a failed save. On the next start the model is listed as missing;
   *Delete model* then removes only the entry.
 
+Neither step is ever reported as done when it was not, and Lightweight never
+describes the pair as atomic: it is not, and no supported platform offers a way
+to make it so. What it guarantees instead is that every state reachable by a
+failure or an interruption is one a retry finishes safely:
+
+| What happened | What you see | How to finish |
+|---|---|---|
+| Refused before anything changed (any 4xx, `model_file_not_deleted`, `io_error`) | the model is listed as before, file in place | fix what the message names, then delete again; or *Remove from list* |
+| File deleted, catalog not saved (`model_file_deleted_catalog_not_saved`) | the model is listed as **missing** | delete again: the file is found already gone, and only the entry is removed (`"file": "already_missing"`) |
+| Process stopped after the delete, before the save | after restart, the model is listed as **missing** | the same |
+| The request got no answer (network failure, Gateway restarted) | the panel re-reads the list and says what it finds | if the model is still listed, delete again; it is either still there (deleted then) or missing (only the entry goes) |
+| The model's folder is not there (drive unplugged, network share not mounted) | `model_file_unreachable`, nothing changed | reconnect the drive or share and delete again; or *Remove from list*, which forgets the entry and leaves whatever is on the drive alone |
+| The share is mounted but refuses the delete (read-only export, permissions) | `model_file_not_deleted`, nothing changed | fix the share's permissions, or *Remove from list* |
+
+A retry of an *imported* model's deletion is still a deletion of an imported
+original, so it needs the same machine; from elsewhere, *Remove from list*
+finishes it.
+
+The one interruption the order cannot make harmless is the opposite one —
+the record removed while its file survives — and the order exists to make it
+impossible. It can still arise one way: a Windows junction swap onto another
+hard link of the same file (see the Windows row below), which leaves the data
+and removes the entry; importing the file again restores it.
+
 The opposite order — save, then delete — is what this replaced: a crash or a
 failed delete after the save could leave a file on disk that no record names,
 which no retry could find again.
@@ -200,7 +267,7 @@ be sure every check was about that one file, and deletes only through them:
 
 | Platform | How the file is deleted | What is left |
 |---|---|---|
-| Linux, macOS | The folder is opened once and compared with the folder checked (device and inode). The entry is read *inside that open folder* without following a link (`fstatat`) and compared with the file checked, then unlinked from that same open folder (`unlinkat`). Swapping the folder, or any folder above it, for a link or another folder changes nothing: the open folder is the checked one, or the identities disagree and nothing is deleted (`model_file_replaced`). | POSIX has no "unlink this name only if it is still this file". In the instant between the final check and the unlink, a program that can write to **the model's own folder** could rename a different file onto the model's name, and that file would be unlinked instead. Doing so needs write access to that folder — which already lets that program delete the model file itself — and the delete can still never leave that folder. |
+| Linux, macOS | The folder is opened once and compared with the folder checked (device and inode). The entry is read *inside that open folder* without following a link (`fstatat`) and compared with the file checked, then unlinked from that same open folder (`unlinkat`). Swapping the folder, or any folder above it, for a link or another folder changes nothing: the open folder is the checked one, or the identities disagree and nothing is deleted (`model_file_replaced`). | POSIX has no "unlink this name only if it is still this file". In the instant between the final check and the unlink, a program that can write to **the model's own folder** could rename a different file onto the model's name, and that name would be unlinked instead. That gains the program nothing: `unlinkat` never follows the last component, so a link put there is removed itself, not its target; the folder is pinned by its open handle, so nothing outside it can be reached; and replacing a name in that folder already requires write access to it, which lets the program delete that name directly. In a sticky folder (mode `+t`, like `/tmp`) the program cannot replace a name owned by someone else at all. A hard link to the substituted file elsewhere keeps its data. |
 | Windows | The file is opened once, without following a link or junction at its name, its identity (volume serial number and file index) compared with the file checked, and the deletion set on that open handle. | Nothing that can reach a different file: the file deleted is the file checked, whatever any path now leads to. One narrow case remains: Windows removes the *name* the handle was opened by, so if a folder on the path was swapped for a junction to a place holding another hard link to that same file, that other name is removed instead, the model's own name and its data are left, and the entry is removed — the one way a model file can outlive its entry. No other file is touched. |
 
 A file or folder that was *already* different before the request was made —
@@ -213,19 +280,89 @@ that moment, not the absence of links.
 The Gateway also holds its single model-operation lock for the whole removal,
 so no download, import or load of Lightweight's own can interleave.
 
+A rename-to-a-hidden-name-then-verify scheme was considered for Linux and macOS
+and not adopted: the window it narrows is open only to a program that could
+already delete the file, the same rename race exists against the hidden name,
+and a crash in the middle would leave a stray file that no record names — the
+very state the order above exists to prevent.
+
 `crates/lightweight-catalog/src/removal.rs` has a test for each of these
 substitutions, made in exactly that window — the folder moved and recreated
 with a same-sized file of the same name, the file replaced, the file removed,
-and on Linux and macOS the folder, a folder higher up, or the file swapped for
-a link to a same-sized victim — each asserting the substitute survives and the
-entry is kept. A delete that looked the path up again fails every one of them.
+on Linux and macOS the folder, a folder higher up, or the file swapped for
+a link to a same-sized victim, and on Windows the folder swapped for a
+**junction** to a same-sized victim — each asserting the substitute survives
+and the entry is kept. A delete that looked the path up again fails every one of
+them. The link tests are `cfg(unix)` and run on the Linux and both macOS CI
+runners; the junction and held-open tests are `cfg(windows)`; the folder,
+file-replaced, file-removed and hard-link tests run on all four.
+
+### Hard links
+
+A model file with another hard link — a backup made with `ln`, a deduplicating
+tool, `cp -l` — is one file with two names. *Delete model* removes the
+model's name only; the other name keeps the data, byte for byte, and the disk
+space is not freed until the last name is gone. Lightweight does not look for
+other names (there is no portable way to find them) and does not report the
+link count; the dialog's "permanently deleted from disk" is true of the
+model's name, and this is the one case where the data outlives it. A test
+asserts the other name survives with identical contents.
+
+### The loaded model, and other operations
+
+The model the engine has loaded is refused (`model_in_use`). The Gateway reads
+which model is loaded only **after** taking its model-operation lock, and every
+load makes its model resident while holding that lock, so a load that finishes
+an instant before the removal is always seen. (Before this was fixed the loaded
+model was read first and the lock taken second, so a load of the same model
+finishing in between could have had its file deleted under the running engine.)
+A download, import or load already running makes the removal fail with
+`model_operation_in_progress`; nothing waits and nothing is cancelled.
+
+`hermes models remove` hands the removal to the Gateway serving the profile
+when one answers on the profile's port, so the same lock and the same loaded
+check apply. When none answers it edits the catalog file directly. A Gateway
+serving the same data directory on **another** port (started with a one-off
+`--port` that was never saved) is not seen: the file is deleted on Linux and
+macOS even if that Gateway has it loaded (the engine keeps the open file until
+it stops), Windows refuses while the engine holds it, and that Gateway, which
+holds the catalog in memory, may write the entry back on its next save, where
+it shows as missing. Stop such a Gateway before removing models with the CLI.
+
+## Recommended permissions for model storage
+
+Deletion is only as safe as the folders it works in. The protections above
+assume that nobody who should not be able to delete models can write to the
+folders that hold them.
+
+- **The storage folder** (Settings → Model storage, or the default in the data
+  directory) should be owned by the account the Gateway runs as and not
+  writable by group or others (`chmod 700` or `755`, never `775`/`777`). On
+  Windows, keep the default inherited ACLs of a folder in the user's profile;
+  do not grant *Everyone* or *Users* modify rights.
+- **Do not use a shared, world-writable folder** (`/tmp`, `/var/tmp`, a
+  public share) for models. A sticky folder limits what others can do to your
+  files, but anyone can still plant names beside them.
+- **Folders above it** should not be writable by other accounts either: the
+  pinned delete defeats a swap made during a removal, but a folder already
+  swapped before the request is indistinguishable from the user moving files.
+- **Imported originals you never want deleted** — the only copy of a
+  fine-tune, say — can be marked read-only (`chmod a-w`, or the Read-only
+  attribute on Windows). Lightweight refuses to delete a read-only file on every
+  platform and never clears the flag; *Remove from list* still works.
+- **Network shares** should be mounted so the Gateway's account can delete what
+  it downloaded. A read-only or permission-denied share makes deletion fail
+  cleanly (`model_file_not_deleted`, nothing changed); an unmounted one is
+  refused as unreachable rather than treated as "already deleted".
 
 ## Windows notes
 
 - A file another program has open (an editor, an antivirus scan, another
   inference engine) usually cannot be deleted: Windows reports a sharing
   violation. The removal fails with `model_file_not_deleted` and nothing
-  changes; close the other program and try again.
+  changes; close the other program and try again. A test holds the file open
+  without delete sharing and asserts exactly that, then that the retry succeeds
+  once the handle closes.
 - A file marked **read-only** is never deleted, and Lightweight never clears
   the attribute — that would be undoing a protection the user chose. The
   delete call alone would not honour it (Rust's standard library has deleted
