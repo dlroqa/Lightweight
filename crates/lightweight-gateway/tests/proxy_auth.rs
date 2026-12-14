@@ -802,11 +802,34 @@ async fn raw(
         .nth(1)
         .and_then(|status| status.parse().ok())
         .expect("a status line");
-    let body = text
-        .split_once("\r\n\r\n")
-        .and_then(|(_, body)| serde_json::from_str(body).ok())
-        .unwrap_or(serde_json::Value::Null);
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    // A handler's response passes through the in-flight counter, which wraps
+    // its body, so it is sent chunked; a middleware refusal is not.
+    let chunked = head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked");
+    let body = if chunked {
+        dechunk(body)
+    } else {
+        body.to_owned()
+    };
+    let body = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
     (status, body)
+}
+
+/// The payload of an HTTP/1.1 chunked body.
+fn dechunk(mut rest: &str) -> String {
+    let mut payload = String::new();
+    while let Some((size, after)) = rest.split_once("\r\n") {
+        let size =
+            usize::from_str_radix(size.split(';').next().unwrap_or("").trim(), 16).unwrap_or(0);
+        if size == 0 || after.len() < size {
+            break;
+        }
+        payload.push_str(&after[..size]);
+        rest = after[size..].trim_start_matches("\r\n");
+    }
+    payload
 }
 
 /// A loopback gateway with no key at all: the desktop's default.

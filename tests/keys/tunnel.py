@@ -21,9 +21,11 @@ Three deployments, one tunnel each:
 (b) misconfigured: no `--behind-proxy` and no key at all. Every relayed
     request is refused 403 `proxy_requires_key`; a direct loopback caller is
     still served.
-(c) misconfigured: no `--behind-proxy`, but keys exist. Relayed requests are
-    treated as remote: the panel API needs a key (401), machine-only routes are
-    403 `local_only` even to the admin key.
+(c) misconfigured: no `--behind-proxy`, but a static `--api-key`. A plain
+    loopback gateway turns auth on only for a static key (named keys are loaded
+    only with `--behind-proxy` or an exposed bind, so a named key is 401 here).
+    Relayed requests are treated as remote: the panel API needs the key (401
+    without it), and machine-only routes are 403 `local_only` even to it.
 
 If a tunnel cannot be established the run FAILS with "tunnel unavailable":
 nothing here is allowed to pass without the real edge in the path. The summary
@@ -36,6 +38,7 @@ from __future__ import annotations
 
 import json
 import re
+import os
 import shutil
 import socket
 import subprocess
@@ -116,7 +119,7 @@ class Tunnel:
         return response.status == 200 or isinstance(response.json().get("error"), dict)
 
     def __enter__(self) -> "Tunnel":
-        for attempt in range(1, 4):
+        for attempt in range(1, 6):
             url = self._start_once()
             if url:
                 time.sleep(5)  # let the name exist before the first lookup
@@ -130,7 +133,7 @@ class Tunnel:
                 self._stop()
             print(f"tunnel attempt {attempt} failed; log:\n"
                   + self.log.read_text(encoding="utf-8", errors="replace")[-3000:], flush=True)
-            time.sleep(10 * attempt)
+            time.sleep(15 * attempt)  # quick-tunnel provisioning is rate-limited (429)
         check(False, f"tunnel unavailable: no quick tunnel to 127.0.0.1:{self.port} became reachable")
         finish("Real Cloudflare tunnel")
         raise SystemExit(1)
@@ -238,25 +241,28 @@ def keyless_without_flag(binary: Path, cloudflared: Path, work: Path) -> None:
 def keyed_without_flag(binary: Path, cloudflared: Path, work: Path) -> None:
     home = work / "c"
     home.mkdir(parents=True)
-    I = create_key(binary, home, "chat-app", "inference").get("key", "")
-    A = create_key(binary, home, "operator", "admin").get("key", "")
+    named = create_key(binary, home, "operator", "admin").get("key", "")
+    static = "tunnel-static-" + os.urandom(12).hex()
     port = 18713
-    with Gateway(binary, home, port, ["127.0.0.1"]) as gateway, \
+    with Gateway(binary, home, port, ["127.0.0.1"], extra=["--api-key", static]) as gateway, \
             Tunnel(cloudflared, port, work / "tunnel-c.log") as tunnel:
-        RAN_AGAINST_EDGE.append(f"(c) no --behind-proxy, keys via {tunnel.url}")
+        RAN_AGAINST_EDGE.append(f"(c) no --behind-proxy, static key via {tunnel.url}")
         t = tunnel.at
         for path in ("/api/v1/system", "/api/v1/models", "/api/v1/gateway/keys"):
             got = via("GET", t(path))
             check(got.status == 401, f"(c) tunnel, no key: GET {path} needs a key ({got.status})")
-        got = via("GET", t("/v1/models"), key=I)
-        check(got.status == 200, f"(c) tunnel, inference key: GET /v1/models ({got.status})")
-        got = via("GET", t("/api/v1/models"), key=A)
-        check(got.status == 200, f"(c) tunnel, admin key: GET /api/v1/models ({got.status})")
+        got = via("GET", t("/v1/models"), key=named)
+        check(got.status == 401,
+              f"(c) tunnel, named key: not loaded without --behind-proxy ({got.status})")
+        got = via("GET", t("/v1/models"), key=static)
+        check(got.status == 200, f"(c) tunnel, static key: GET /v1/models ({got.status})")
+        got = via("GET", t("/api/v1/models"), key=static)
+        check(got.status == 200, f"(c) tunnel, static key: GET /api/v1/models ({got.status})")
         before = key_count(binary, home)
         for method, path, body in MACHINE_ONLY:
-            got = via(method, t(path), key=A, body=body)
+            got = via(method, t(path), key=static, body=body)
             check(got.status == 403 and got.code == "local_only",
-                  f"(c) tunnel, admin key: {method} {path} is machine-only ({got.status} {got.code})")
+                  f"(c) tunnel, static key: {method} {path} is machine-only ({got.status} {got.code})")
         check(key_count(binary, home) == before, "(c) no key was minted through the tunnel")
         got = call("GET", gateway.local("/api/v1/system"))
         check(got.status == 200, f"(c) direct loopback, no key: panel access kept ({got.status})")
