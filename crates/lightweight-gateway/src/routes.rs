@@ -92,6 +92,16 @@ impl ApiError {
     }
 }
 
+/// A `403` in the gateway's usual error envelope, for refusals decided before
+/// any handler runs (the outermost middleware in `lib.rs`).
+pub(crate) fn forbidden(message: impl Into<String>, code: &'static str) -> Response {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        ErrorEnvelope::invalid_request(message, code),
+    )
+    .into_response()
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let body = serde_json::to_vec(&*self.envelope).unwrap_or_else(|_| {

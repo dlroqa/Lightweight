@@ -88,11 +88,34 @@ pub const DEFAULT_PORT: u16 = 11434;
 #[derive(Clone, Copy)]
 pub struct TrustForwarded(pub bool);
 
+/// Whether any request may be treated as coming from this machine.
+///
+/// Inserted beside [`TrustForwarded`] by [`app`]; `false` only for a gateway
+/// started with `--no-local-trust`. A router assembled without it (a test's
+/// `oneshot`) keeps local trust on, as before the setting existed.
+#[derive(Clone, Copy)]
+pub struct LocalTrust(pub bool);
+
+/// What the outermost middleware needs to decide who a request is from.
+#[derive(Clone)]
+struct PeerGuard {
+    rules: scheduler::PeerRules,
+    state: Arc<GatewayState>,
+}
+
 pub fn app(state: Arc<GatewayState>) -> Router {
     // Read before `state` is moved into `with_state`: the extractor learns
     // whether to honour `CF-Connecting-IP` from this, and only a gateway started
     // behind a trusted proxy sets it.
     let trust_forwarded = TrustForwarded(state.config.trust_forwarded);
+    let local_trust = LocalTrust(!state.config.no_local_trust);
+    let guard = PeerGuard {
+        rules: scheduler::PeerRules {
+            trust_forwarded: trust_forwarded.0,
+            local_trust: local_trust.0,
+        },
+        state: Arc::clone(&state),
+    };
     Router::new()
         .route("/health", get(routes::health))
         .route("/metrics", get(routes::metrics))
@@ -185,6 +208,7 @@ pub fn app(state: Arc<GatewayState>) -> Router {
         // `CF-Connecting-IP` header may be trusted. Off unless the gateway was
         // started behind a trusted proxy.
         .layer(axum::Extension(trust_forwarded))
+        .layer(axum::Extension(local_trust))
         .with_state(state)
         // This has to be the outermost layer. It removes a marker supplied by
         // a client before adding one only for an actual loopback peer, so a
@@ -193,7 +217,7 @@ pub fn app(state: Arc<GatewayState>) -> Router {
         // its own state because the `Extension` above sits *inside* it and is
         // not on the request yet when this runs.
         .layer(axum::middleware::from_fn_with_state(
-            trust_forwarded,
+            guard,
             mark_loopback_control,
         ))
 }
@@ -239,7 +263,7 @@ fn is_panel_management_path(path: &str) -> bool {
 ///
 /// [`PeerKey::from_request`]: scheduler::PeerKey::from_request
 async fn mark_loopback_control(
-    axum::extract::State(TrustForwarded(trust_forwarded)): axum::extract::State<TrustForwarded>,
+    axum::extract::State(guard): axum::extract::State<PeerGuard>,
     mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
@@ -249,8 +273,20 @@ async fn mark_loopback_control(
         .get::<ConnectInfo<std::net::SocketAddr>>()
         .map(|ConnectInfo(peer)| *peer);
     let is_local =
-        scheduler::PeerKey::from_request(socket, request.headers(), trust_forwarded).is_local();
-    if !trust_forwarded && is_local && scheduler::is_relayed(request.headers()) {
+        scheduler::PeerKey::from_request_with(socket, request.headers(), guard.rules).is_local();
+
+    // A gateway with no key at all serves only this machine, by design: its
+    // whole defence is that nothing else can reach it. A loopback request
+    // that is not provably this machine — relayed by a proxy or tunnel, or
+    // addressed to a foreign host name — is exactly what that design cannot
+    // admit, so it is refused outright rather than served with the open
+    // policy. A remote socket never reaches a keyless gateway (an exposed bind
+    // refuses to start without a key), so only the loopback case is judged.
+    let loopback_socket = socket.is_some_and(|peer| peer.ip().to_canonical().is_loopback());
+    if loopback_socket && !is_local && !guard.state.auth_policy().is_enabled() {
+        return refuse_unprovable_local(request.headers());
+    }
+    if !guard.rules.trust_forwarded && loopback_socket && scheduler::is_relayed(request.headers()) {
         warn_unconfigured_proxy();
     }
 
@@ -266,24 +302,90 @@ async fn mark_loopback_control(
     next.run(request).await
 }
 
+/// The refusal a keyless gateway gives a loopback request it cannot prove came
+/// from this machine.
+///
+/// Two codes, because the two have different fixes. `proxy_requires_key`: the
+/// request carries a header a relaying proxy adds, and the fix is a key and
+/// `--behind-proxy` (or, for a local program behind a local HTTP proxy,
+/// excluding the gateway from that proxy). `host_not_allowed`: the request was
+/// addressed to a foreign name, the shape of DNS rebinding, and the fix is to
+/// use `localhost` or `127.0.0.1`. The header's *name* is said; no value is.
+fn refuse_unprovable_local(headers: &axum::http::HeaderMap) -> axum::response::Response {
+    let relayed_by = scheduler::RELAY_HEADERS
+        .iter()
+        .find(|name| headers.contains_key(**name));
+    let (message, code) = if let Some(name) = relayed_by {
+        warn_once_relayed_without_key();
+        (
+            format!(
+                "This gateway has no API key, so it serves only programs on this machine that \
+                 connect to it directly. This request was relayed by a proxy or tunnel (it \
+                 carries a {name} header) and was refused. To publish the gateway through a \
+                 tunnel or reverse proxy, create an API key (hermes key create) and restart it \
+                 with --behind-proxy. If a program on this machine reached it through a local \
+                 HTTP proxy, exclude the gateway from that proxy (for example \
+                 NO_PROXY=localhost,127.0.0.1)."
+            ),
+            "proxy_requires_key",
+        )
+    } else {
+        warn_once_foreign_host();
+        (
+            "This gateway has no API key, so it answers only requests addressed to localhost, \
+             127.0.0.1, [::1] or this machine's single-label name. This request was addressed \
+             to another host name — how a web page uses DNS rebinding to reach a local \
+             server — and was refused. Open the gateway at http://127.0.0.1:<port>/ instead."
+                .to_owned(),
+            "host_not_allowed",
+        )
+    };
+    routes::forbidden(message, code)
+}
+
+fn warn_once_relayed_without_key() {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            target: lightweight_observability::targets::API,
+            "refused a request relayed by a proxy or tunnel: this gateway has no API key, so it \
+             serves only this machine. To publish it, create a key (hermes key create) and \
+             restart with --behind-proxy (or HERMES_BEHIND_PROXY=1). Further refusals are not \
+             logged"
+        );
+    }
+}
+
+fn warn_once_foreign_host() {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            target: lightweight_observability::targets::API,
+            "refused a loopback request addressed to a foreign host name (possible DNS \
+             rebinding from a web page): a gateway without an API key answers only localhost, \
+             127.0.0.1, [::1] and single-label names. Further refusals are not logged"
+        );
+    }
+}
+
 /// Say, once per process, that a loopback request arrived through a proxy the
 /// gateway was not told about.
 ///
-/// Without `--behind-proxy` every loopback caller is this machine, so a tunnel
-/// pointed at such a gateway relays the internet into the key-free panel
-/// surface. Nothing is refused here, because a gateway not behind a proxy must
-/// keep serving its local clients exactly as before. The log line is what tells
-/// an operator their tunnel needs the flag.
+/// Such a request is never treated as this machine (see
+/// [`scheduler::PeerKey::from_request_with`]): it needs a key like any remote
+/// caller, and the machine-only controls refuse it. That is the safe outcome,
+/// but the operator should still declare the proxy, so that the scheduler keys
+/// each client by its own address rather than lumping them all together.
 fn warn_unconfigured_proxy() {
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         tracing::warn!(
             target: lightweight_observability::targets::API,
             "a loopback request carried proxy headers (such as CF-Connecting-IP or \
-             X-Forwarded-For), but this gateway was not started with --behind-proxy, \
-             so it treats every request the proxy relays as coming from this machine. \
-             If a tunnel or reverse proxy publishes this gateway, restart it with \
-             --behind-proxy (or HERMES_BEHIND_PROXY=1)"
+             X-Forwarded-For), but this gateway was not started with --behind-proxy. Such \
+             requests are treated as coming from another machine: they need an API key, and \
+             the machine-only controls refuse them. If a tunnel or reverse proxy publishes \
+             this gateway, restart it with --behind-proxy (or HERMES_BEHIND_PROXY=1)"
         );
     }
 }

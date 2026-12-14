@@ -93,12 +93,15 @@ Refusals:
 
 ## Behind a proxy
 
-With `--behind-proxy`, a request relayed by the tunnel (anything carrying
-`CF-Connecting-IP` or another forwarding header) is never local, so it needs a
-key, and its scope applies, exactly like a request from another machine.
-Forged forwarding headers from a remote peer are not read at all. Without
-`--behind-proxy`, a tunnel on this machine makes every relayed request look
-local — that remains an unsupported configuration (the gateway logs a warning).
+A request relayed by a proxy or tunnel (anything carrying `CF-Connecting-IP` or
+another forwarding header) is never local, **with or without `--behind-proxy`**.
+It needs a key, and its scope applies, exactly like a request from another
+machine. The same holds for a loopback request addressed to a foreign host name
+(DNS rebinding), and for every request under `--no-local-trust`. Forged
+forwarding headers from a remote peer are not read at all. A gateway with no key
+refuses such requests outright (`proxy_requires_key`, `host_not_allowed`). See
+[REMOTE_ACCESS.md](REMOTE_ACCESS.md) for the full rules and the supported
+configurations.
 
 ## Router node keys
 

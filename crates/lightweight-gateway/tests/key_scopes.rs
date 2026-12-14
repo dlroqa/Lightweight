@@ -556,7 +556,24 @@ enum Origin {
     /// A remote client relayed by a tunnel on this machine, to a gateway
     /// started with `--behind-proxy`.
     Proxied,
+    /// A remote client relayed over loopback by a proxy that says so
+    /// (`X-Forwarded-For`), to a gateway *not* started with `--behind-proxy`.
+    /// Until PR #87 this was indistinguishable from [`Origin::Local`].
+    RelayedUntrusted,
+    /// A web page in a browser on this machine that reached the gateway over
+    /// loopback by DNS rebinding: its `Host` (and `Origin`) are its own name.
+    Rebound,
 }
+
+impl Origin {
+    /// Whether the gateway may treat this origin as the machine itself.
+    const fn is_this_machine(self) -> bool {
+        matches!(self, Self::Local)
+    }
+}
+
+/// The name a DNS-rebinding page addresses the gateway by.
+const REBOUND_HOST: &str = "attacker.example";
 
 /// How a request was answered, as far as access is concerned.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -576,7 +593,7 @@ enum Outcome {
 fn expected(route: &Route, origin: Origin, credential: Credential) -> Outcome {
     // A same-machine request to the control API carries the loopback marker
     // and needs no key at all — unchanged by scopes. Only `/api/v1` is marked.
-    if origin == Origin::Local && route.template.starts_with("/api/v1/") {
+    if origin.is_this_machine() && route.template.starts_with("/api/v1/") {
         return Outcome::Admitted;
     }
     match route.class {
@@ -768,7 +785,9 @@ impl Gateway {
 
     fn base(&self, origin: Origin) -> String {
         let port = match origin {
-            Origin::Local | Origin::Proxied => self.local.port,
+            Origin::Local | Origin::Proxied | Origin::RelayedUntrusted | Origin::Rebound => {
+                self.local.port
+            }
             Origin::Remote => self.remote.port,
         };
         format!("http://127.0.0.1:{port}")
@@ -787,8 +806,20 @@ impl Gateway {
         let mut builder = self
             .client
             .request(method, format!("{}{path}", self.base(origin)));
-        if origin == Origin::Proxied {
-            builder = builder.header("cf-connecting-ip", TUNNELLED_CLIENT);
+        match origin {
+            Origin::Proxied => builder = builder.header("cf-connecting-ip", TUNNELLED_CLIENT),
+            Origin::RelayedUntrusted => {
+                builder = builder.header("x-forwarded-for", TUNNELLED_CLIENT);
+            }
+            Origin::Rebound => {
+                // Exactly what the browser sends: its own name in `Host`, and
+                // the same name in `Origin`, so the same-origin check passes.
+                let authority = format!("{REBOUND_HOST}:{}", self.local.port);
+                builder = builder
+                    .header("host", authority.as_str())
+                    .header("origin", format!("http://{authority}"));
+            }
+            Origin::Local | Origin::Remote => {}
         }
         if let Some(bearer) = bearer {
             builder = builder.header("authorization", bearer);
@@ -966,6 +997,23 @@ async fn every_route_answers_every_key_from_this_machine_and_another_by_its_clas
 async fn every_route_answers_every_key_behind_a_trusted_proxy_by_its_class() {
     ensure_provider();
     check_matrix(true, &[Origin::Local, Origin::Remote, Origin::Proxied]).await;
+}
+
+/// A tunnel or reverse proxy the operator did not declare with
+/// `--behind-proxy`, and a DNS-rebinding page, both reach the gateway over
+/// loopback. Every route must answer them exactly as it answers another
+/// machine: no key-free panel access, and `local_only` for the machine-only
+/// controls even with an administrative key.
+#[tokio::test]
+async fn every_route_answers_an_undeclared_proxy_and_a_rebinding_page_as_another_machine() {
+    ensure_provider();
+    check_matrix(false, &[Origin::RelayedUntrusted, Origin::Rebound]).await;
+}
+
+#[tokio::test]
+async fn every_route_answers_a_rebinding_page_behind_a_trusted_proxy_as_another_machine() {
+    ensure_provider();
+    check_matrix(true, &[Origin::Rebound]).await;
 }
 
 // --- Deleting a model ----------------------------------------------------------

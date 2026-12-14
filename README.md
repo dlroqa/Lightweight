@@ -622,21 +622,25 @@ panel opened at `http://localhost:<port>`, a local script) and keeps key-free
 access to `/api/v1` and the machine-only controls. The desktop app starts its
 own gateway without `--behind-proxy`, so none of this changes it.
 
-**Not supported, because they cannot be told apart from a local process:**
+**Header-less forwarders cannot be told apart from a local process:** a tunnel
+ingress whose `service` is `tcp://…` or `ssh://…`, Cloudflare WARP or
+private-network routing to this machine, an SSH `-L`/`-R` forward, `socat`, or
+a reverse proxy configured to add no forwarding header. Run the gateway with
+**`--no-local-trust`** and a key for those (nothing is then treated as this
+machine), or bind it to a non-loopback address and point the forwarder there.
 
-- a tunnel ingress whose `service` is `tcp://…`, `ssh://…` or anything else that
-  relays raw bytes, and Cloudflare WARP / private-network routing to this
-  machine: these add no header at all;
-- any other reverse proxy (nginx, Caddy, Traefik, `tailscale serve`, an SSH
-  `-R` forward, `socat`) unless it sets `CF-Connecting-IP` to the client's
-  address on every request and overwrites any copy the client sent. One that
-  adds `X-Forwarded-For` or `Via` but not `CF-Connecting-IP` fails closed (every
-  caller needs the key and none reaches the machine-only controls), but its
-  callers then share one place in the fair queue. One that adds nothing at all
-  hands every caller this machine's access;
-- publishing a gateway through any proxy **without** `--behind-proxy`: every
-  relayed request is then this machine. The gateway logs one warning the first
-  time it sees proxy headers on a loopback request without the flag.
+Other HTTP reverse proxies (nginx, Caddy, Traefik, `tailscale serve`) that add
+`X-Forwarded-For`, `Forwarded`, `Via` or `X-Real-IP` fail closed: every caller
+needs the key and none reaches the machine-only controls. Without
+`CF-Connecting-IP` their callers share one place in the fair queue.
+
+**A proxy without `--behind-proxy`** no longer makes relayed requests look
+local. Any loopback request carrying a forwarding header is treated as another
+machine, and a gateway with **no key** refuses it outright (`403
+proxy_requires_key`). A loopback request addressed to a foreign host name (DNS
+rebinding from a web page) is treated the same way (`403 host_not_allowed` on a
+keyless gateway). [docs/REMOTE_ACCESS.md](docs/REMOTE_ACCESS.md) has the full
+rules, every supported configuration, and the remaining assumptions.
 
 For defence in depth, put the hostname behind a
 [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/policies/access/)

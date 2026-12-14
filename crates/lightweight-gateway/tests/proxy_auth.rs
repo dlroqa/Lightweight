@@ -330,27 +330,41 @@ async fn a_direct_local_caller_behind_a_proxy_keeps_key_free_panel_access() {
     assert_eq!(server.get("/v1/models", &[]).await, 401);
 }
 
+/// Until PR #87 this test was `without_proxy_trust_a_forwarded_header_changes_nothing`
+/// and asserted that a loopback request carrying `CF-Connecting-IP` kept
+/// key-free panel access on a gateway not started with `--behind-proxy`. That
+/// was the hole: a tunnel pointed at such a gateway relays every internet
+/// caller over loopback, so all of them were "this machine". The header is
+/// still not *read* without trust, but a relayed request is now another
+/// machine: it needs the key like any remote caller.
 #[tokio::test]
-async fn without_proxy_trust_a_forwarded_header_changes_nothing() {
+async fn without_proxy_trust_a_relayed_request_is_another_machine() {
     ensure_provider();
-    // A gateway not started behind a proxy never reads the header, so a local
-    // client that happens to send one is still this machine.
     let server = Server::start(IpAddr::V4(Ipv4Addr::LOCALHOST), false).await;
-    let forwarded = [("cf-connecting-ip", TUNNELLED_CLIENT)];
-    for path in ["/api/v1/system", "/api/v1/logs", "/api/v1/conversations"] {
-        assert_ne!(server.get(path, &forwarded).await, 401, "GET {path}");
+    for shape in relayed_shapes() {
+        for path in ["/api/v1/system", "/api/v1/logs", "/api/v1/conversations"] {
+            assert_eq!(server.get(path, &shape).await, 401, "GET {path} {shape:?}");
+        }
+        assert_eq!(
+            server
+                .send(
+                    reqwest::Method::POST,
+                    "/api/v1/chat/completions",
+                    &shape,
+                    Some(chat_body()),
+                )
+                .await,
+            401,
+            "{shape:?}"
+        );
+        // With the key it is served, as any remote caller with the key is.
+        let mut keyed = shape.clone();
+        let auth = bearer();
+        keyed.push(("authorization", auth.as_str()));
+        assert_eq!(server.get("/api/v1/system", &keyed).await, 200, "{shape:?}");
     }
-    assert_ne!(
-        server
-            .send(
-                reqwest::Method::POST,
-                "/api/v1/chat/completions",
-                &forwarded,
-                Some(chat_body()),
-            )
-            .await,
-        401
-    );
+    // A direct local caller, sending none of those headers, is unchanged.
+    assert_ne!(server.get("/api/v1/system", &[]).await, 401);
 }
 
 #[tokio::test]
@@ -620,24 +634,41 @@ async fn a_direct_local_caller_keeps_machine_only_controls() {
             );
         }
     }
-    // Without proxy trust a local client that happens to send a forwarding
-    // header is still this machine, exactly as before.
-    let (server, _) = Server::start_with_store(IpAddr::V4(Ipv4Addr::LOCALHOST), false).await;
-    let status = server
-        .send(
-            reqwest::Method::POST,
-            "/api/v1/gateway/keys",
-            &[
-                ("cf-connecting-ip", TUNNELLED_CLIENT),
-                ("x-forwarded-for", "192.0.2.1"),
-            ],
-            Some(json!({"name": "local"})),
-        )
-        .await;
-    assert!(
-        (200..300).contains(&status),
-        "untrusted header changed a local mint: {status}"
-    );
+    // Without proxy trust a request carrying a forwarding header was relayed,
+    // so it is another machine: no mint without a key, and `local_only` with
+    // an administrative one. (Until PR #87 this asserted the mint succeeded —
+    // the hole an undeclared tunnel opened.)
+    let (server, ordinary) = Server::start_with_store(IpAddr::V4(Ipv4Addr::LOCALHOST), false).await;
+    let relayed = [
+        ("cf-connecting-ip", TUNNELLED_CLIENT),
+        ("x-forwarded-for", "192.0.2.1"),
+    ];
+    let mint = |headers: Vec<(&'static str, String)>| {
+        let mut builder = server
+            .client
+            .post(format!("{}/api/v1/gateway/keys", server.base))
+            .json(&json!({"name": "relayed"}));
+        for (name, value) in headers {
+            builder = builder.header(name, value);
+        }
+        builder.send()
+    };
+    let headers = |with_key: bool| {
+        let mut list: Vec<(&'static str, String)> = relayed
+            .iter()
+            .map(|(name, value)| (*name, (*value).to_owned()))
+            .collect();
+        if with_key {
+            list.push(("authorization", ordinary.clone()));
+        }
+        list
+    };
+    let anonymous = mint(headers(false)).await.expect("request");
+    assert_eq!(anonymous.status().as_u16(), 401);
+    let keyed = mint(headers(true)).await.expect("request");
+    assert_eq!(keyed.status().as_u16(), 403);
+    let body: serde_json::Value = keyed.json().await.expect("json");
+    assert_eq!(body["error"]["code"], "local_only");
 }
 
 #[tokio::test]
@@ -732,4 +763,205 @@ async fn the_storage_location_is_changed_only_from_this_machine() {
         .await;
     assert_eq!(status, 200, "a direct local caller saves the location");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// --- A gateway with no key, DNS rebinding, and --no-local-trust -------------
+
+/// Send a request exactly as written, with a chosen `Host`, and return the
+/// status and the body. `reqwest` derives `Host` from the URL; a rebinding
+/// browser's `Host` is its own name.
+async fn raw(
+    base: &str,
+    method: &str,
+    path: &str,
+    host: &str,
+    headers: &[(&str, &str)],
+) -> (u16, serde_json::Value) {
+    use std::fmt::Write as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let address = base.trim_start_matches("http://");
+    let mut stream = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("connect");
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: 0\r\n"
+    );
+    for (name, value) in headers {
+        let _ = write!(request, "{name}: {value}\r\n");
+    }
+    request.push_str("\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("write the request");
+    let mut response = Vec::new();
+    let _ = stream.read_to_end(&mut response).await;
+    let text = String::from_utf8_lossy(&response);
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|status| status.parse().ok())
+        .expect("a status line");
+    let body = text
+        .split_once("\r\n\r\n")
+        .and_then(|(_, body)| serde_json::from_str(body).ok())
+        .unwrap_or(serde_json::Value::Null);
+    (status, body)
+}
+
+/// A loopback gateway with no key at all: the desktop's default.
+async fn keyless(trust_forwarded: bool) -> Server {
+    Server::serve(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        GatewayConfig {
+            trust_forwarded,
+            ..GatewayConfig::default()
+        },
+    )
+    .await
+}
+
+const EVERY_KIND_OF_PATH: &[&str] = &[
+    "/health",
+    "/version",
+    "/props",
+    "/v1/models",
+    "/api/v1/system",
+    "/api/v1/gateway/keys",
+    "/",
+];
+
+#[tokio::test]
+async fn a_keyless_gateway_refuses_anything_a_proxy_relayed() {
+    ensure_provider();
+    // `cloudflared tunnel --url http://127.0.0.1:11434` in front of a gateway
+    // with no key: before PR #87 every internet caller was this machine and
+    // needed nothing. Now every relayed request is refused, whatever it asks
+    // for, and the refusal names the fix.
+    let server = keyless(false).await;
+    let host = server.base.trim_start_matches("http://").to_owned();
+    for shape in relayed_shapes() {
+        for path in EVERY_KIND_OF_PATH {
+            let (status, body) = raw(&server.base, "GET", path, &host, &shape).await;
+            assert_eq!(status, 403, "GET {path} {shape:?}");
+            assert_eq!(
+                body["error"]["code"], "proxy_requires_key",
+                "{path} {shape:?}"
+            );
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("--behind-proxy")),
+                "{body}"
+            );
+        }
+    }
+    // The same gateway still serves this machine, key-free, as it always has.
+    for path in ["/health", "/v1/models", "/api/v1/system"] {
+        let (status, _) = raw(&server.base, "GET", path, &host, &[]).await;
+        assert_eq!(status, 200, "direct GET {path}");
+    }
+}
+
+#[tokio::test]
+async fn a_keyless_gateway_refuses_a_rebinding_page() {
+    ensure_provider();
+    let server = keyless(false).await;
+    let port = server.base.rsplit(':').next().expect("a port").to_owned();
+    let foreign = format!("attacker.example:{port}");
+    let origin = format!("http://{foreign}");
+    for path in EVERY_KIND_OF_PATH {
+        let (status, body) = raw(&server.base, "GET", path, &foreign, &[]).await;
+        assert_eq!(status, 403, "GET {path}");
+        assert_eq!(body["error"]["code"], "host_not_allowed", "{path}");
+    }
+    // The write a rebinding page would actually make: same-origin by its own
+    // reckoning, so the cross-origin guard alone would have let it through.
+    let (status, body) = raw(
+        &server.base,
+        "POST",
+        "/api/v1/gateway/keys",
+        &foreign,
+        &[("origin", origin.as_str())],
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert_eq!(body["error"]["code"], "host_not_allowed");
+    // Every name a local client really uses is still served.
+    for name in [
+        format!("127.0.0.1:{port}"),
+        format!("localhost:{port}"),
+        format!("[::1]:{port}"),
+        format!("app.localhost:{port}"),
+        format!("mybox:{port}"),
+    ] {
+        let (status, _) = raw(&server.base, "GET", "/api/v1/system", &name, &[]).await;
+        assert_eq!(status, 200, "Host {name}");
+    }
+}
+
+#[tokio::test]
+async fn a_rebinding_page_is_another_machine_on_a_gateway_with_a_key() {
+    ensure_provider();
+    for trust in [false, true] {
+        let (server, ordinary) =
+            Server::start_with_store(IpAddr::V4(Ipv4Addr::LOCALHOST), trust).await;
+        let port = server.base.rsplit(':').next().expect("a port").to_owned();
+        let foreign = format!("attacker.example:{port}");
+        let origin = format!("http://{foreign}");
+        let (status, _) = raw(&server.base, "GET", "/api/v1/system", &foreign, &[]).await;
+        assert_eq!(status, 401, "trust={trust}: panel read without a key");
+        let (status, _) = raw(
+            &server.base,
+            "POST",
+            "/api/v1/gateway/keys",
+            &foreign,
+            &[("origin", origin.as_str())],
+        )
+        .await;
+        assert_eq!(status, 401, "trust={trust}: mint without a key");
+        let (status, body) = raw(
+            &server.base,
+            "POST",
+            "/api/v1/gateway/keys",
+            &foreign,
+            &[
+                ("origin", origin.as_str()),
+                ("authorization", ordinary.as_str()),
+            ],
+        )
+        .await;
+        assert_eq!(status, 403, "trust={trust}: mint with an admin key");
+        assert_eq!(body["error"]["code"], "local_only");
+    }
+}
+
+#[tokio::test]
+async fn without_local_trust_a_loopback_caller_is_another_machine() {
+    ensure_provider();
+    // `--no-local-trust`: for a host reached by SSH port forwarding, a
+    // TCP-mode tunnel or a VPN client, none of which add a header.
+    let server = Server::serve(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        GatewayConfig {
+            auth: AuthPolicy::with_static_key(KEY.into()),
+            no_local_trust: true,
+            manages_keys: true,
+            ..GatewayConfig::default()
+        },
+    )
+    .await;
+    for path in ["/api/v1/system", "/api/v1/gateway/keys", "/v1/models"] {
+        assert_eq!(server.get(path, &[]).await, 401, "GET {path} without a key");
+    }
+    let auth = bearer();
+    let keyed = [("authorization", auth.as_str())];
+    assert_eq!(server.get("/api/v1/system", &keyed).await, 200);
+    for (method, path, body) in machine_only_writes() {
+        assert_eq!(
+            server.send(method.clone(), path, &keyed, body).await,
+            403,
+            "{method} {path} with the key"
+        );
+    }
 }

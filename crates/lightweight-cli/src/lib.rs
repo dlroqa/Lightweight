@@ -197,6 +197,19 @@ enum Command {
         /// effect. Without it a loopback gateway is unchanged.
         #[arg(long)]
         behind_proxy: bool,
+        /// Treat no request as coming from this machine.
+        ///
+        /// For a host whose loopback is reached by forwarders that add no
+        /// header — SSH port forwarding, a TCP-mode tunnel, a VPN client that
+        /// connects locally — which the gateway cannot tell from a local
+        /// program. Every request then needs an API key (the gateway refuses
+        /// to start without one), the panel needs it too, and keys, the bind
+        /// addresses, the storage location and imported originals can no
+        /// longer be changed over HTTP: use `hermes key …` and `hermes models …`
+        /// on the machine with the gateway stopped. Set `HERMES_NO_LOCAL_TRUST`
+        /// for the same effect.
+        #[arg(long)]
+        no_local_trust: bool,
     },
     /// Estimate what a model would cost to load, and whether it fits.
     Estimate {
@@ -1118,6 +1131,7 @@ fn run(
             concurrency,
             web_root,
             behind_proxy,
+            no_local_trust,
         } => {
             // Only this command needs an async runtime, so it is built here
             // rather than wrapping every command in one.
@@ -1151,6 +1165,7 @@ fn run(
                 // would rather not carry it on the command line. Any non-empty
                 // value other than `0`/`false` counts as set.
                 behind_proxy: *behind_proxy || env_flag("HERMES_BEHIND_PROXY"),
+                no_local_trust: *no_local_trust || env_flag("HERMES_NO_LOCAL_TRUST"),
                 concurrency: *concurrency,
                 web_root: web_root.clone(),
             }))?;

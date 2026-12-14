@@ -20,6 +20,13 @@ pub struct GatewayConfig {
     /// trusted. On only when the gateway was started with `--behind-proxy`; see
     /// [`crate::TrustForwarded`] and [`crate::scheduler::PeerKey::resolve`].
     pub trust_forwarded: bool,
+    /// Whether no request is ever treated as coming from this machine
+    /// (`--no-local-trust`). For a host whose loopback is reached by
+    /// forwarders that add no header — SSH port forwarding, a TCP-mode tunnel,
+    /// a VPN client connecting locally — and so cannot be told from a local
+    /// process. Every request then needs a key, and the machine-only controls
+    /// are refused over HTTP. See [`crate::scheduler::PeerRules`].
+    pub no_local_trust: bool,
     /// Whether this gateway enforces named API keys, and so reloads them from
     /// the store when they change at runtime. True for an exposed or proxied
     /// bind; false for a plain loopback bind, which serves its local clients
@@ -80,6 +87,7 @@ impl Default for GatewayConfig {
         Self {
             auth: AuthPolicy::Disabled,
             trust_forwarded: false,
+            no_local_trust: false,
             manages_keys: false,
             max_concurrent_requests: 1,
             queue_timeout: std::time::Duration::from_secs(600),
