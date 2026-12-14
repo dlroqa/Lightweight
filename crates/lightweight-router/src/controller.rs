@@ -188,6 +188,16 @@ async fn load(state: Arc<RouterState>, action: Action) {
                 retry_in_secs = retry_in.as_secs(),
                 "placement: load failed; backing off"
             );
+            if let Some(explanation) = explain_failure(code.as_deref(), &action.node.to_string()) {
+                tracing::warn!(
+                    target: targets::ROUTER,
+                    route,
+                    node = %action.node,
+                    deployment = %action.deployment,
+                    code = code.as_deref(),
+                    "placement: {explanation}"
+                );
+            }
             state
                 .metrics
                 .record_placement_action(route, "load", "failed");
@@ -352,6 +362,26 @@ async fn control_get(
     Ok(body)
 }
 
+/// A sentence for an operator, for the failures whose fix is not on the node's
+/// model but in the router's own configuration.
+///
+/// The structured `code` is recorded either way (it is what the panel and the
+/// metrics read), but `insufficient_scope` deserves words: since key scopes, a
+/// node key that is enough to *route* — inference — is not enough to *place*,
+/// because placement loads models through the node's administrative control
+/// API. Without this line the log says only "load rejected", and the operator
+/// goes looking at the model instead of the key.
+fn explain_failure(code: Option<&str>, node: &str) -> Option<String> {
+    match code {
+        Some("insufficient_scope") => Some(format!(
+            "the node key for {node} is inference-only; placement needs an administrative key \
+             (create one on the node with `hermes key create --scope admin`, or change this one \
+             with `hermes key scope <id> admin`)"
+        )),
+        _ => None,
+    }
+}
+
 fn error_code(body: &Value) -> Option<String> {
     body["error"]["code"].as_str().map(str::to_owned)
 }
@@ -374,6 +404,40 @@ fn encode_segment(segment: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_inference_only_node_key_is_explained_as_the_reason_placement_failed() {
+        let explanation =
+            explain_failure(Some("insufficient_scope"), "gpu-box").expect("explained");
+        assert!(explanation.contains("gpu-box"), "{explanation}");
+        assert!(explanation.contains("inference-only"), "{explanation}");
+        assert!(explanation.contains("administrative key"), "{explanation}");
+        assert_eq!(
+            explain_failure(Some("insufficient_memory"), "gpu-box"),
+            None
+        );
+        assert_eq!(explain_failure(None, "gpu-box"), None);
+    }
+
+    #[test]
+    fn a_scope_refusal_keeps_its_code_rather_than_a_bare_status() {
+        // The node's 403 body, as the gateway sends it. Placement records the
+        // node's own code, so the panel can say "needs an admin key" rather
+        // than "http_403".
+        let body = serde_json::json!({
+            "error": {
+                "message": "this API key is inference-only",
+                "type": "permission_error",
+                "code": "insufficient_scope",
+            }
+        });
+        assert_eq!(error_code(&body).as_deref(), Some("insufficient_scope"));
+        assert_eq!(
+            FailureReason::of_code("insufficient_scope"),
+            FailureReason::ModelFailed,
+            "start_load maps an unknown refusal code to LoadRejected from here"
+        );
+    }
 
     #[test]
     fn a_path_segment_is_escaped() {

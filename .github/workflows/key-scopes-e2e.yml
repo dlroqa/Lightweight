@@ -1,0 +1,192 @@
+# Key permissions, end to end, against the real binary.
+#
+# fresh install: a new data directory, an inference-only and an admin key made
+#   with the CLI, a real gateway on loopback and on the runner's network
+#   address, a real pinned model (SmolLM2-135M, ~100 MiB, digest-pinned in the
+#   product's catalog) downloaded and loaded by the admin key, the real OpenAI
+#   SDK answering a chat completion with the inference key, every management
+#   route refused to that key, and the admin key deleting models. See
+#   tests/keys/fresh_install.py.
+#
+# upgrade: a data directory made by the published v0.9.0 binary (verified
+#   against the release's SHA256SUMS), then read by this build: what existing
+#   keys keep, how they are narrowed, and that v0.9.0 still reads the file. See
+#   tests/keys/upgrade.py.
+#
+# real tunnel: the only job here with a third-party service in the path. A real
+#   Cloudflare edge (an account-less `cloudflared tunnel --url` quick tunnel on
+#   *.trycloudflare.com, cloudflared pinned by version and SHA-256) fronts a
+#   real gateway on loopback: --behind-proxy with keys (supported), no flag and
+#   no key (refused: proxy_requires_key), and no flag with keys (treated as
+#   remote). If no tunnel can be established the job fails with "tunnel
+#   unavailable" rather than passing. See tests/keys/tunnel.py.
+#
+# same-machine router: a real `hermes router` placing the real pinned model on
+#   a real gateway on the same runner - over the network address (the node
+#   key's scope applies), over 127.0.0.1 (it does not: this machine needs no
+#   key on /api/v1), and under --no-local-trust (it applies again) - plus every
+#   supported and refused Host/Origin form on a keyless loopback gateway. See
+#   tests/keys/same_machine_router.py.
+#
+# Simulated vs real: "remote" in fresh-install and upgrade is the runner's own
+# network address (a real socket, a real non-loopback peer, no proxy); the
+# in-process Rust suites (crates/lightweight-gateway/tests/key_scopes.rs,
+# proxy_auth.rs) simulate a tunnel by presenting a loopback peer with the
+# headers a tunnel adds. Only the real-tunnel job sends traffic through
+# Cloudflare.
+name: key scopes e2e
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: key-scopes-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  fresh-install:
+    name: fresh install (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, label: linux-x64 }
+          - { os: macos-15, label: macos-arm64 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned toolchain
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: key-scopes-e2e
+      - name: Build the CLI
+        run: cargo build --release -p lightweight-cli --bin hermes
+      - name: The inference client
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --disable-pip-version-check openai
+      - name: Fresh install with an inference-only and an admin key
+        run: |
+          cd tests/keys
+          "$RUNNER_TEMP/venv/bin/python" fresh_install.py "$GITHUB_WORKSPACE/target/release/hermes" "$RUNNER_TEMP/keys-fresh"
+      - name: Gateway log
+        if: always()
+        run: cat "$RUNNER_TEMP"/keys-fresh/home/serve-*.log 2>/dev/null | tail -n 200 || true
+
+  upgrade:
+    name: upgrade from v0.9.0 (linux-x64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned toolchain
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: key-scopes-e2e
+      - name: Build the CLI
+        run: cargo build --release -p lightweight-cli --bin hermes
+      - name: The published v0.9.0 CLI, checked against its SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/v0.9.0"
+          cd "$RUNNER_TEMP/v0.9.0"
+          gh release download v0.9.0 --repo "$GITHUB_REPOSITORY" \
+            --pattern 'hermes-0.9.0-x86_64-unknown-linux-gnu.tar.gz' --pattern SHA256SUMS
+          grep ' hermes-0.9.0-x86_64-unknown-linux-gnu.tar.gz$' SHA256SUMS | sha256sum -c -
+          tar xzf hermes-0.9.0-x86_64-unknown-linux-gnu.tar.gz
+          OLD="$(find "$PWD" -type f -name hermes -perm -u+x | head -n1)"
+          test -n "$OLD"
+          echo "OLD_HERMES=$OLD" >> "$GITHUB_ENV"
+      - name: Upgrade an installation that has v0.9.0 keys
+        run: |
+          cd tests/keys
+          python3 upgrade.py "$OLD_HERMES" "$GITHUB_WORKSPACE/target/release/hermes" "$RUNNER_TEMP/keys-upgrade"
+      - name: Gateway log
+        if: always()
+        run: cat "$RUNNER_TEMP"/keys-upgrade/home/serve-*.log 2>/dev/null | tail -n 200 || true
+
+  same-machine-router:
+    name: same-machine router and host forms (linux-x64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned toolchain
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: key-scopes-e2e
+      - name: Build the CLI
+        run: cargo build --release -p lightweight-cli --bin hermes
+      - name: Router and node on one machine; --no-local-trust; Host and Origin forms
+        run: |
+          cd tests/keys
+          python3 same_machine_router.py "$GITHUB_WORKSPACE/target/release/hermes" "$RUNNER_TEMP/keys-router"
+      - name: Gateway and router logs
+        if: always()
+        run: |
+          for f in "$RUNNER_TEMP"/keys-router/home/serve-*.log "$RUNNER_TEMP"/keys-router/home/router-*.log; do
+            [ -f "$f" ] && { echo "== $f"; tail -n 120 "$f"; }
+          done
+          true
+
+  real-tunnel:
+    name: real Cloudflare tunnel (linux-x64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CLOUDFLARED_VERSION: "2026.12.0"
+      # cloudflared-linux-amd64 of that release: the digest GitHub records for
+      # the asset and the one in the release notes, which agree.
+      CLOUDFLARED_SHA256: 55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned toolchain
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: key-scopes-e2e
+      - name: Build the CLI
+        run: cargo build --release -p lightweight-cli --bin hermes
+      - name: cloudflared, pinned and checked
+        run: |
+          mkdir -p "$RUNNER_TEMP/cloudflared"
+          cd "$RUNNER_TEMP/cloudflared"
+          curl -fsSL --retry 3 -o cloudflared \
+            "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-amd64"
+          echo "${CLOUDFLARED_SHA256}  cloudflared" | sha256sum -c -
+          chmod +x cloudflared
+          ./cloudflared --version
+      - name: Keys through a real Cloudflare quick tunnel
+        run: |
+          cd tests/keys
+          python3 tunnel.py "$GITHUB_WORKSPACE/target/release/hermes" "$RUNNER_TEMP/cloudflared/cloudflared" "$RUNNER_TEMP/keys-tunnel"
+      - name: Gateway and tunnel logs
+        if: always()
+        run: |
+          for f in "$RUNNER_TEMP"/keys-tunnel/*/serve-*.log "$RUNNER_TEMP"/keys-tunnel/tunnel-*.log; do
+            [ -f "$f" ] || continue
+            echo "== $f"; tail -n 120 "$f"
+          done

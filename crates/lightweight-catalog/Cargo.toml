@@ -24,5 +24,18 @@ reqwest.workspace = true
 sha2.workspace = true
 hex.workspace = true
 
+# Deleting a model's file through the directory it was inspected in (`openat`,
+# `unlinkat`), so a parent directory swapped for a link between the check and
+# the delete cannot redirect it. Safe wrappers: this crate stays
+# `forbid(unsafe_code)`. Already in the graph through lightweight-system-info.
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+# The Windows equivalent needs a handle-based delete, which is only reachable
+# through `unsafe` Win32 calls; those live in lightweight-sys, the workspace's
+# one FFI crate.
+[target.'cfg(windows)'.dependencies]
+lightweight-sys.workspace = true
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

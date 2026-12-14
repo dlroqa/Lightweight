@@ -36,6 +36,7 @@ use lightweight_core::Actionable;
 use lightweight_inference::BackendError;
 use lightweight_inference::generation::{FinishReason, GenerationEvent};
 use lightweight_observability::targets;
+use lightweight_store::KeyScope;
 use serde_json::json;
 
 use crate::auth::AuthFailure;
@@ -89,6 +90,16 @@ impl ApiError {
             StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         Self::new(status, ErrorEnvelope::from_error(err))
     }
+}
+
+/// A `403` in the gateway's usual error envelope, for refusals decided before
+/// any handler runs (the outermost middleware in `lib.rs`).
+pub(crate) fn forbidden(message: impl Into<String>, code: &'static str) -> Response {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        ErrorEnvelope::invalid_request(message, code),
+    )
+    .into_response()
 }
 
 impl IntoResponse for ApiError {
@@ -148,6 +159,12 @@ pub async fn version() -> Response {
 /// llama.cpp's endpoint, answered with *our* numbers. A client that probes it
 /// must be told the same context `/v1/models` advertises; two endpoints
 /// disagreeing about the window is worse than one of them being absent.
+///
+/// | Caller | `n_ctx`, `total_slots`, `build_info` | `model_path`, `hermes.engine` |
+/// |---|---|---|
+/// | no key, or a wrong one, on a bind that needs one | yes | no |
+/// | inference-only key | yes | no |
+/// | administrative key, or a gateway that needs no key | yes | yes |
 pub async fn props(State(state): State<Arc<GatewayState>>, headers: HeaderMap) -> Response {
     let Some(model) = state.catalog.resident().await else {
         return ApiError::from_backend(&BackendError::NoModelLoaded).into_response();
@@ -161,9 +178,17 @@ pub async fn props(State(state): State<Arc<GatewayState>>, headers: HeaderMap) -
     // probes this endpoint, and a 401 would degrade that into a guess. The
     // context and the slot count are what it came for; the filesystem path is
     // not.
-    let body = if is_authorized(&state, &headers) {
+    //
+    // The path, and the engine's own answer that also carries it, go only to
+    // administrative access (an admin key, or no key on a gateway that needs
+    // none). An inference-only key is handed to an app that chats; where the
+    // weights sit on this machine's disk is an operator's fact, so that key
+    // gets exactly what an unauthenticated probe gets. Inference clients lose
+    // nothing: they read `default_generation_settings.n_ctx`, which every
+    // caller is given.
+    let body = if authorize(&state, &headers).is_none() {
         // The engine's own answer, for whoever is diagnosing a disagreement
-        // between what was asked for and what is being served. Authorized
+        // between what was asked for and what is being served. Administrative
         // callers only, and not because it is secret: it carries the engine's
         // model path, which is the one thing `redacted` exists to remove.
         match state.backend.engine_props().await {
@@ -177,8 +202,12 @@ pub async fn props(State(state): State<Arc<GatewayState>>, headers: HeaderMap) -
 }
 
 /// `GET /v1/models`.
+///
+/// Open to an inference-only key: a client has to be able to learn which model
+/// to name before it can chat, and the list reveals nothing a completion would
+/// not.
 pub async fn models(State(state): State<Arc<GatewayState>>, headers: HeaderMap) -> Response {
-    if let Some(refusal) = authorize(&state, &headers) {
+    if let Some(refusal) = authorize_inference(&state, &headers) {
         return refusal;
     }
     axum::Json(ModelList::new(state.catalog.rows().await)).into_response()
@@ -190,8 +219,11 @@ pub async fn models(State(state): State<Arc<GatewayState>>, headers: HeaderMap) 
 /// authentication rules, but reports readiness even with no resident model so
 /// a client can distinguish "no model" from an unreachable provider without
 /// consulting the private `/api/v1` control plane.
+///
+/// Open to an inference-only key for the same reason: it is what the federated
+/// Router probes a node with, and routing needs nothing more than inference.
 pub async fn capabilities(State(state): State<Arc<GatewayState>>, headers: HeaderMap) -> Response {
-    if let Some(refusal) = authorize(&state, &headers) {
+    if let Some(refusal) = authorize_inference(&state, &headers) {
         return refusal;
     }
     let model = state.catalog.resident().await.map(|model| CapabilityModel {
@@ -221,6 +253,12 @@ pub async fn capabilities(State(state): State<Arc<GatewayState>>, headers: Heade
 /// token counts and queue depth describe what this machine is doing, and on an
 /// exposed bind that is not public information. It carries no prompt text, no
 /// completion text and no filesystem path — see [`crate::metrics`].
+///
+/// Administrative, not inference: a scrape is an operator's view of the whole
+/// machine — every key's traffic, not the caller's own — and an inference key
+/// handed to one app has no reason to watch what every other consumer is
+/// doing. A Prometheus scraper is given an administrative key, or scrapes from
+/// the machine itself.
 pub async fn metrics(State(state): State<Arc<GatewayState>>, headers: HeaderMap) -> Response {
     if let Some(refusal) = authorize(&state, &headers) {
         return refusal;
@@ -880,10 +918,43 @@ fn is_authorized(state: &GatewayState, headers: &HeaderMap) -> bool {
     state.auth_policy().check(presented).is_ok()
 }
 
-/// Check the request's credentials, if any are required.
+/// Check the request's credentials, and that they are administrative.
 ///
 /// Returns the refusal to send, or `None` when the request may proceed.
+///
+/// **Administrative is the default, on purpose.** Every `/api/v1` handler — and
+/// every one added later — calls this, so the safe outcome of forgetting to
+/// think about scopes is "an inference key cannot reach it". The handful of
+/// endpoints an inference key needs opt *down* explicitly, through
+/// [`authorize_inference`] or [`admit_request`]; nothing has to opt up. The
+/// alternative, a permissive default with an admin check sprinkled on the
+/// dangerous handlers, is how a new endpoint that deletes things ships open.
+///
+/// A same-machine control request (the loopback marker) is admitted with no
+/// key, exactly as before scopes: the panel and the CLI on this machine are
+/// inside the boundary a key protects. A missing or invalid key is still a
+/// 401; a valid key with too little scope is a 403 (`insufficient_scope`), so a
+/// client can tell "wrong key" from "right key, wrong kind".
 pub(crate) fn authorize(state: &GatewayState, headers: &HeaderMap) -> Option<Response> {
+    require_scope(state, headers, KeyScope::Admin)
+}
+
+/// Check the request's credentials for an inference-level endpoint.
+///
+/// For the read-only parts of the public OpenAI surface a client needs before
+/// it can chat — `/v1/models` and `/v1/capabilities`. Any valid key passes;
+/// the generation endpoints themselves go through [`admit_request`], which
+/// additionally meters.
+pub(crate) fn authorize_inference(state: &GatewayState, headers: &HeaderMap) -> Option<Response> {
+    require_scope(state, headers, KeyScope::Inference)
+}
+
+/// The one implementation behind [`authorize`] and [`authorize_inference`].
+fn require_scope(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    required: KeyScope,
+) -> Option<Response> {
     // The panel is served by this gateway and cannot safely carry the static
     // key. The router marks only same-machine `/api/v1` requests; see the
     // middleware for the spoofing guard.
@@ -893,7 +964,11 @@ pub(crate) fn authorize(state: &GatewayState, headers: &HeaderMap) -> Option<Res
     let presented = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok());
-    state.auth_policy().check(presented).err().map(unauthorized)
+    match state.auth_policy().grant(presented) {
+        Err(failure) => Some(unauthorized(failure)),
+        Ok(grant) if grant.allows(required) => None,
+        Ok(_) => Some(insufficient_scope()),
+    }
 }
 
 /// Refuse a state-changing control request that a foreign page forged.
@@ -961,12 +1036,14 @@ pub(crate) fn admit_request(state: &GatewayState, headers: &HeaderMap) -> Option
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok());
 
-    let caller = match state.auth_policy().identify(presented) {
-        Ok(caller) => caller,
+    // Any valid key may generate: inference is the lowest scope, so there is no
+    // scope to refuse here, only a credential to check and a key to meter.
+    let grant = match state.auth_policy().grant(presented) {
+        Ok(grant) => grant,
         Err(failure) => return Some(unauthorized(failure)),
     };
 
-    let record = caller?;
+    let record = grant.key?;
     if record.limit.is_unlimited() {
         return None;
     }
@@ -975,6 +1052,32 @@ pub(crate) fn admit_request(state: &GatewayState, headers: &HeaderMap) -> Option
         Ok(()) => None,
         Err(throttled) => Some(too_many_requests(throttled)),
     }
+}
+
+/// The 403 a valid key without enough scope becomes.
+///
+/// Distinct from the 401 on purpose. The key *is* valid — retrying with the
+/// same one, or prompting the user to re-enter it, will not help — and the
+/// message names the fix: an administrative key. `permission_error` is the
+/// type OpenAI's own API uses for an authenticated caller that may not do the
+/// thing, so OpenAI clients already surface it sensibly.
+fn insufficient_scope() -> Response {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        ErrorEnvelope {
+            error: lightweight_api::error::ErrorBody {
+                message: "this API key is inference-only: it can chat, complete and list models, \
+                          but model management and other administrative operations need an \
+                          administrative key"
+                    .to_owned(),
+                r#type: "permission_error".to_owned(),
+                param: None,
+                code: "insufficient_scope".to_owned(),
+                hermes: None,
+            },
+        },
+    )
+    .into_response()
 }
 
 /// The 401 an auth failure becomes, shared by [`authorize`] and

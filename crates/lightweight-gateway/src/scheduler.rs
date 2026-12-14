@@ -112,17 +112,27 @@ impl PeerKey {
     /// which is not local. Before 0.9.0 a value like that fell back to the
     /// loopback socket and read as local, which let a valid ordinary key reach
     /// the machine-only controls through a proxy that passed a client's header on.
+    ///
+    /// Without trust, a loopback request carrying the header is still relayed:
+    /// its address is not read, but it is never this machine either (see
+    /// [`Self::from_request_with`]). Before this, a tunnel pointed at a gateway
+    /// started without `--behind-proxy` made every relayed caller local.
     pub fn resolve(
         socket: Option<SocketAddr>,
         cf_connecting_ip: Option<&str>,
         trust: bool,
     ) -> Self {
-        if trusts_forwarding(socket, trust)
-            && let Some(value) = cf_connecting_ip
-        {
-            return Self(Some(forwarded_client(value)));
+        let Some(value) = cf_connecting_ip else {
+            return Self::direct(socket);
+        };
+        if !is_loopback_socket(socket) {
+            return Self::direct(socket);
         }
-        Self::direct(socket)
+        if trust {
+            Self(Some(forwarded_client(value)))
+        } else {
+            Self(Some(Self::UNKNOWN_RELAYED))
+        }
     }
 
     /// The key for a request, read from its socket and its full header set.
@@ -147,23 +157,79 @@ impl PeerKey {
         headers: &axum::http::HeaderMap,
         trust: bool,
     ) -> Self {
-        if !trusts_forwarding(socket, trust) {
-            return Self::direct(socket);
-        }
-        let mut values = headers.get_all(FORWARDED_CLIENT_HEADER).iter();
-        match (values.next(), values.next()) {
-            (Some(value), None) => Self(Some(
-                value
-                    .to_str()
-                    .map_or(Self::UNKNOWN_RELAYED, forwarded_client),
-            )),
-            (Some(_), Some(_)) => Self(Some(Self::UNKNOWN_RELAYED)),
-            (None, _) if is_relayed(headers) => Self(Some(Self::UNKNOWN_RELAYED)),
-            (None, _) => Self::direct(socket),
-        }
+        Self::from_request_with(
+            socket,
+            headers,
+            PeerRules {
+                trust_forwarded: trust,
+                ..PeerRules::default()
+            },
+        )
     }
 
-    /// The shared key of a relayed request whose client address is unknown.
+    /// [`Self::from_request`], under the gateway's full set of [`PeerRules`].
+    ///
+    /// A loopback socket is only *evidence* of this machine. It is believed
+    /// when nothing about the request contradicts it, and every contradiction
+    /// fails closed to [`Self::UNKNOWN_RELAYED`], which is never local:
+    ///
+    /// * **Relayed, with or without trust.** Any header in [`RELAY_HEADERS`]
+    ///   means something relayed the request. Behind a trusted proxy the client
+    ///   address is read as described above; without trust it is not read, but
+    ///   the request is not this machine either. A tunnel or reverse proxy that
+    ///   an operator forgot to declare with `--behind-proxy` therefore no longer
+    ///   hands the internet this machine's privileges.
+    /// * **Addressed to someone else's name.** A browser on this machine can be
+    ///   steered to loopback by DNS rebinding: a page on `attacker.example`
+    ///   re-resolves its own name to `127.0.0.1` and calls the gateway. Its
+    ///   `Origin` and `Host` then agree, so the same-origin check passes, and
+    ///   only the name gives it away. A loopback request is local only when its
+    ///   `Host` is a name that cannot be rebound: see [`is_loopback_host`].
+    /// * **Local trust turned off** (`--no-local-trust`): nothing is this
+    ///   machine. For a host reached through a header-less forwarder (SSH port
+    ///   forwarding, a TCP-mode tunnel, a VPN client that connects locally),
+    ///   which cannot be told apart from a local process at all.
+    pub fn from_request_with(
+        socket: Option<SocketAddr>,
+        headers: &axum::http::HeaderMap,
+        rules: PeerRules,
+    ) -> Self {
+        let key = Self::classify(socket, headers, rules.trust_forwarded);
+        if !rules.local_trust && key.is_local() {
+            return Self(Some(Self::UNKNOWN_RELAYED));
+        }
+        key
+    }
+
+    fn classify(socket: Option<SocketAddr>, headers: &axum::http::HeaderMap, trust: bool) -> Self {
+        // No socket (a test's `oneshot`) or a peer on another machine: the
+        // socket says everything, and no header can change it.
+        if !is_loopback_socket(socket) {
+            return Self::direct(socket);
+        }
+        if trust {
+            let mut values = headers.get_all(FORWARDED_CLIENT_HEADER).iter();
+            match (values.next(), values.next()) {
+                (Some(value), None) => {
+                    return Self(Some(
+                        value
+                            .to_str()
+                            .map_or(Self::UNKNOWN_RELAYED, forwarded_client),
+                    ));
+                }
+                (Some(_), Some(_)) => return Self(Some(Self::UNKNOWN_RELAYED)),
+                (None, _) => {}
+            }
+        }
+        if is_relayed(headers) || !is_loopback_host(headers) {
+            return Self(Some(Self::UNKNOWN_RELAYED));
+        }
+        Self::direct(socket)
+    }
+
+    /// The shared key of a request that is not provably this machine and whose
+    /// client address is unknown: relayed without a usable client address,
+    /// addressed to a foreign host name, or received with local trust off.
     ///
     /// The unspecified address is never a real peer and is not loopback, so a
     /// request keyed by it is never [`Self::is_local`]. All such requests share
@@ -209,15 +275,100 @@ pub fn is_relayed(headers: &axum::http::HeaderMap) -> bool {
     RELAY_HEADERS.iter().any(|name| headers.contains_key(*name))
 }
 
-/// Whether forwarded headers may be read for a request: only behind a trusted
-/// proxy, and only from a loopback socket, the proxy's own connection.
+/// How the gateway decides whether a request came from this machine.
+///
+/// The default is a gateway started with neither `--behind-proxy` nor
+/// `--no-local-trust`: no forwarded address is read, and a direct loopback
+/// request addressed to a loopback name is this machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerRules {
+    /// A trusted proxy fronts this gateway (`--behind-proxy`): read its
+    /// `CF-Connecting-IP` for the client address.
+    pub trust_forwarded: bool,
+    /// Whether any request may be this machine at all. Off with
+    /// `--no-local-trust`, for a host whose loopback is reached by forwarders
+    /// that add no header.
+    pub local_trust: bool,
+}
+
+impl Default for PeerRules {
+    fn default() -> Self {
+        Self {
+            trust_forwarded: false,
+            local_trust: true,
+        }
+    }
+}
+
+/// Whether the socket peer is loopback.
 ///
 /// The address is canonicalised first, so a dual-stack listener that reports
 /// the connector as `::ffff:127.0.0.1` is recognised as loopback. Without that,
 /// such a gateway ignored the header and keyed every relayed request by its
 /// (local) socket.
-fn trusts_forwarding(socket: Option<SocketAddr>, trust: bool) -> bool {
-    trust && socket.is_some_and(|address| address.ip().to_canonical().is_loopback())
+fn is_loopback_socket(socket: Option<SocketAddr>) -> bool {
+    socket.is_some_and(|address| address.ip().to_canonical().is_loopback())
+}
+
+/// Whether a loopback request's `Host` is a name DNS rebinding cannot forge.
+///
+/// Rebinding needs a name the attacker's DNS answers for, so it always arrives
+/// as a dotted public name. Accepted, so a local client keeps working however
+/// it spells this machine:
+///
+/// * no `Host` at all (HTTP/1.0, or a client that set none) — not a browser;
+/// * an IP literal, any address, with or without a port — nothing resolves it;
+/// * `localhost` and any `*.localhost` name — browsers resolve these to
+///   loopback themselves and never ask DNS (RFC 6761);
+/// * a single-label name (`mybox`, as Debian maps its hostname to `127.0.1.1`) —
+///   not a name anyone can register in public DNS.
+///
+/// Refused: every other name, including this machine's own fully qualified
+/// one, and a `Host` that is not valid text. A local client using such a name
+/// is still served; it just counts as another machine, and on a gateway with
+/// no API key it is refused with `host_not_allowed`.
+pub fn is_loopback_host(headers: &axum::http::HeaderMap) -> bool {
+    let mut values = headers.get_all(axum::http::header::HOST).iter();
+    match (values.next(), values.next()) {
+        (None, _) => true,
+        (Some(value), None) => value.to_str().is_ok_and(host_name_is_loopback),
+        // Two `Host` headers is malformed (RFC 9112 §3.2); believe neither.
+        (Some(_), Some(_)) => false,
+    }
+}
+
+fn host_name_is_loopback(authority: &str) -> bool {
+    let authority = authority.trim();
+    if authority.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    // `[v6]` or `[v6]:port`: an IPv6 literal.
+    if let Some(rest) = authority.strip_prefix('[') {
+        return rest.split_once(']').is_some_and(|(literal, after)| {
+            literal.parse::<std::net::Ipv6Addr>().is_ok()
+                && (after.is_empty() || after.strip_prefix(':').is_some_and(is_port))
+        });
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) if is_port(port) => host,
+        Some(_) => return false,
+        None => authority,
+    };
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    if host.parse::<IpAddr>().is_ok() || host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    !host.contains('.')
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn is_port(port: &str) -> bool {
+    !port.is_empty() && port.len() <= 5 && port.chars().all(|c| c.is_ascii_digit())
 }
 
 /// The client a trusted forwarded value names, or [`PeerKey::UNKNOWN_RELAYED`]
@@ -255,7 +406,20 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for PeerKey {
             .extensions
             .get::<crate::TrustForwarded>()
             .is_some_and(|forwarded| forwarded.0);
-        Ok(Self::from_request(socket, &parts.headers, trust))
+        // Absent (a router assembled without `app`) means local trust is on,
+        // exactly as before the setting existed.
+        let local_trust = parts
+            .extensions
+            .get::<crate::LocalTrust>()
+            .is_none_or(|local| local.0);
+        Ok(Self::from_request_with(
+            socket,
+            &parts.headers,
+            PeerRules {
+                trust_forwarded: trust,
+                local_trust,
+            },
+        ))
     }
 }
 
@@ -1307,13 +1471,23 @@ mod tests {
         );
     }
 
+    /// Until PR #87 this test was `a_forwarded_header_is_ignored_without_trust`
+    /// and asserted `is_local()`. That expectation was how a tunnel started
+    /// without `--behind-proxy` handed every relayed caller this machine's
+    /// privileges: the connector runs here, so each request arrived from
+    /// loopback. Without trust the address is still not *read*, but a relayed
+    /// request is no longer this machine.
     #[test]
-    fn a_forwarded_header_is_ignored_without_trust() {
+    fn a_forwarded_header_without_trust_is_never_local() {
         use std::net::{Ipv4Addr, SocketAddr};
-        // A gateway not started behind a proxy never trusts the header, so the
-        // socket address stands and a loopback peer stays local.
         let socket = Some(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 9));
-        assert!(PeerKey::resolve(socket, Some("192.0.2.10"), false).is_local());
+        let peer = PeerKey::resolve(socket, Some("192.0.2.10"), false);
+        assert!(!peer.is_local());
+        // The value is not believed: the key is the shared unknown one, not
+        // the address the header names.
+        assert_eq!(peer, PeerKey(Some(PeerKey::UNKNOWN_RELAYED)));
+        // No header: a direct local process, local as ever.
+        assert!(PeerKey::resolve(socket, None, false).is_local());
     }
 
     #[test]
@@ -1425,9 +1599,22 @@ mod tests {
             ("cf-connecting-ip", "127.0.0.1"),
             ("x-forwarded-for", "192.0.2.1"),
         ]);
-        // Without trust nothing changes: the loopback socket stands.
+        // Without trust the headers are not *read* — the key is the shared
+        // unknown one, not 192.0.2.1 — but the request was relayed, so it is
+        // not this machine. (Until PR #87 this asserted `is_local()`; see
+        // `a_forwarded_header_without_trust_is_never_local`.)
         let loopback = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 9);
-        assert!(PeerKey::from_request(Some(loopback), &relayed, false).is_local());
+        let untrusted = PeerKey::from_request(Some(loopback), &relayed, false);
+        assert!(!untrusted.is_local());
+        assert_eq!(untrusted, PeerKey(Some(PeerKey::UNKNOWN_RELAYED)));
+        for name in RELAY_HEADERS {
+            let mut map = axum::http::HeaderMap::new();
+            map.insert(*name, axum::http::HeaderValue::from_static("x"));
+            assert!(
+                !PeerKey::from_request(Some(loopback), &map, false).is_local(),
+                "{name} without trust must not read as local"
+            );
+        }
         // From a LAN peer the socket address stands, whatever is sent.
         let lan = SocketAddr::new(Ipv4Addr::new(10, 0, 0, 1).into(), 9);
         assert_eq!(
@@ -2168,5 +2355,116 @@ mod tests {
             },
         );
         assert_eq!(scheduler.band_limits(), BandLimits::for_context(32768));
+    }
+
+    fn host(value: &'static str) -> axum::http::HeaderMap {
+        headers(&[("host", value)])
+    }
+
+    #[test]
+    fn a_loopback_request_is_local_only_when_addressed_to_a_loopback_name() {
+        use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+        let v4 = Some(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 9));
+        let v6 = Some(SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 9));
+        let mapped = Some(SocketAddr::new(
+            Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(),
+            9,
+        ));
+        for socket in [v4, v6, mapped] {
+            for name in [
+                "127.0.0.1:11434",
+                "127.0.0.1",
+                "127.0.1.1:8080",
+                "[::1]:11434",
+                "[::1]",
+                "::1",
+                "localhost:11434",
+                "LOCALHOST",
+                "localhost.",
+                "panel.localhost:5173",
+                "mybox:11434",
+                "my-box",
+                // Any literal: nothing resolves it, so nothing can rebind it.
+                "192.0.2.10:11434",
+                "[2001:db8::1]:80",
+            ] {
+                for trust in [false, true] {
+                    assert!(
+                        PeerKey::from_request(socket, &host(name), trust).is_local(),
+                        "Host {name:?} (trust={trust}) should be local"
+                    );
+                }
+            }
+            for name in [
+                "attacker.example:11434",
+                "attacker.example",
+                "127.0.0.1.nip.io:11434",
+                "localhost.attacker.example",
+                "mybox.lan:11434",
+                "mybox.local",
+                "",
+                ":11434",
+                "localhost:http",
+                "[::1",
+                "[::1]x",
+                "[not-an-address]:80",
+                "localhost:123456",
+            ] {
+                for trust in [false, true] {
+                    let peer = PeerKey::from_request(socket, &host(name), trust);
+                    assert!(
+                        !peer.is_local(),
+                        "Host {name:?} (trust={trust}) must not read as local"
+                    );
+                    assert_eq!(peer, PeerKey(Some(PeerKey::UNKNOWN_RELAYED)));
+                }
+            }
+            // Two Host headers: believe neither.
+            let twice = headers(&[("host", "127.0.0.1"), ("host", "attacker.example")]);
+            assert!(!PeerKey::from_request(socket, &twice, false).is_local());
+            // No Host at all: not a browser, and local.
+            assert!(PeerKey::from_request(socket, &axum::http::HeaderMap::new(), false).is_local());
+        }
+    }
+
+    #[test]
+    fn a_remote_peer_is_keyed_by_its_socket_whatever_its_host() {
+        use std::net::{Ipv4Addr, SocketAddr};
+        let lan = SocketAddr::new(Ipv4Addr::new(10, 0, 0, 1).into(), 9);
+        for name in ["127.0.0.1", "localhost", "attacker.example"] {
+            assert_eq!(
+                PeerKey::from_request(Some(lan), &host(name), false),
+                PeerKey::from_socket(lan)
+            );
+        }
+    }
+
+    #[test]
+    fn without_local_trust_nothing_is_this_machine() {
+        use std::net::{Ipv4Addr, SocketAddr};
+        let rules = PeerRules {
+            trust_forwarded: false,
+            local_trust: false,
+        };
+        let loopback = Some(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 9));
+        for socket in [loopback, None] {
+            let peer = PeerKey::from_request_with(socket, &host("127.0.0.1"), rules);
+            assert!(!peer.is_local());
+        }
+        // A trusted proxy's client is still keyed by its own address.
+        let behind = PeerRules {
+            trust_forwarded: true,
+            local_trust: false,
+        };
+        let relayed = headers(&[("cf-connecting-ip", "192.0.2.10")]);
+        assert_eq!(
+            PeerKey::from_request_with(loopback, &relayed, behind),
+            PeerKey(Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))))
+        );
+        // The default rules are the ones `from_request` has always applied.
+        assert_eq!(
+            PeerKey::from_request_with(loopback, &host("127.0.0.1"), PeerRules::default()),
+            PeerKey::from_request(loopback, &host("127.0.0.1"), false)
+        );
     }
 }

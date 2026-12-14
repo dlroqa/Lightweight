@@ -197,6 +197,19 @@ enum Command {
         /// effect. Without it a loopback gateway is unchanged.
         #[arg(long)]
         behind_proxy: bool,
+        /// Treat no request as coming from this machine.
+        ///
+        /// For a host whose loopback is reached by forwarders that add no
+        /// header — SSH port forwarding, a TCP-mode tunnel, a VPN client that
+        /// connects locally — which the gateway cannot tell from a local
+        /// program. Every request then needs an API key (the gateway refuses
+        /// to start without one), the panel needs it too, and keys, the bind
+        /// addresses, the storage location and imported originals can no
+        /// longer be changed over HTTP: use `hermes key …` and `hermes models …`
+        /// on the machine with the gateway stopped. Set `HERMES_NO_LOCAL_TRUST`
+        /// for the same effect.
+        #[arg(long)]
+        no_local_trust: bool,
     },
     /// Estimate what a model would cost to load, and whether it fits.
     Estimate {
@@ -343,6 +356,22 @@ enum Command {
 #[derive(Subcommand)]
 enum KeyAction {
     /// Mint a new key and print it once.
+    ///
+    /// Every key has a scope, which decides what it may do:
+    ///
+    ///   inference  (the default) for an app or agent that only needs to chat.
+    ///              It can send chat and completion requests and list models.
+    ///              It cannot download, import, load, unload, rename or delete
+    ///              models, and reaches no other administrative endpoint.
+    ///
+    ///   admin      for a machine or person that manages models, such as a
+    ///              federated Router doing placement. It can do everything an
+    ///              inference key can, and also manage models (including
+    ///              deleting model files from disk), run benchmarks, and read
+    ///              jobs, logs, conversations, settings and metrics.
+    ///
+    /// Neither scope can create or revoke keys, change the bind addresses or
+    /// move model storage: those stay limited to this machine.
     Create {
         /// A label for the key, e.g. the agent it is for.
         #[arg(long)]
@@ -353,11 +382,72 @@ enum KeyAction {
         /// Cap requests per day for this key.
         #[arg(long)]
         per_day: Option<u32>,
+        /// What the key may do. Defaults to `inference`, the least privilege.
+        #[arg(long, value_enum)]
+        scope: Option<ScopeArg>,
     },
-    /// List the keys, by prefix. Secrets are never shown.
+    /// List the keys, by prefix, with their scope. Secrets are never shown.
     List,
     /// Revoke a key by its id (from `key list`).
     Revoke { id: String },
+    /// Choose what an existing key may do: `inference` or `admin`.
+    ///
+    /// This is also how a key created before permissions existed — listed as
+    /// `admin (legacy)` — is given a deliberate scope.
+    Scope {
+        /// The key's id (from `key list`).
+        id: String,
+        /// The scope to give it.
+        #[arg(value_enum)]
+        scope: ScopeArg,
+    },
+}
+
+/// A key scope, as the command line spells it.
+///
+/// Its own type rather than a `clap` derive on the store's `KeyScope`, so the
+/// store crate stays free of a command-line dependency; [`ScopeArg::scope`] is
+/// the one place the two meet.
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum ScopeArg {
+    /// Chat, completions and listing models. No model management.
+    Inference,
+    /// Also manage models (download, import, load, unload, rename, delete
+    /// files), benchmarks, jobs, logs and metrics.
+    Admin,
+}
+
+impl ScopeArg {
+    const fn scope(self) -> lightweight_store::KeyScope {
+        match self {
+            Self::Inference => lightweight_store::KeyScope::Inference,
+            Self::Admin => lightweight_store::KeyScope::Admin,
+        }
+    }
+}
+
+/// One line on what a scope allows, for the moment a key is created or changed.
+const fn scope_summary(scope: lightweight_store::KeyScope) -> &'static str {
+    match scope {
+        lightweight_store::KeyScope::Inference => {
+            "can chat, complete and list models; cannot download, import, load, unload, \
+             change or delete models, or reach other admin operations"
+        }
+        lightweight_store::KeyScope::Admin => {
+            "can chat and complete, and also manage models (including deleting model \
+             files from disk), benchmarks, jobs, logs and metrics"
+        }
+    }
+}
+
+/// How `hermes key list` names a key's scope: a legacy key is enforced as
+/// `admin`, and says where that came from.
+fn scope_label(record: &lightweight_store::ApiKeyRecord) -> String {
+    if record.is_legacy() {
+        format!("{} (legacy)", record.effective_scope())
+    } else {
+        record.effective_scope().to_string()
+    }
 }
 
 #[derive(Subcommand)]
@@ -467,15 +557,64 @@ enum ModelsAction {
         #[arg(long)]
         clear: bool,
     },
-    /// Remove a model from the catalog.
+    /// Remove a model from the catalog, and with --delete its file too.
+    ///
+    /// Two different operations. Without --delete this is a catalog-only
+    /// removal: the entry goes, the file is never touched, and the output
+    /// says where it was kept. With --delete the file is permanently deleted
+    /// from disk (not moved to the trash) and then the entry is removed.
+    ///
+    /// A deletion must be confirmed. At a terminal you are shown the model,
+    /// its file and size, and type the model's name; anything else cancels.
+    /// Without a terminal nothing is deleted unless --yes says so, and an
+    /// imported original additionally needs --delete-imported-original.
+    ///
+    /// A gateway serving this profile owns the catalog while it runs, so the
+    /// removal is made through it and its refusals (the loaded model, another
+    /// operation in progress) stand. A gateway that answers but cannot be
+    /// confirmed makes this refuse; nothing is removed. A refusal, a
+    /// cancellation or a partial outcome exits non-zero.
     Remove {
+        /// The model's id, or its alias.
         id: String,
-        /// Also delete the file.
+        /// Delete the model's file from disk as well as its catalog entry.
         ///
-        /// Only ever applies to a model this program downloaded. An imported
-        /// file belongs to you and is left alone.
-        #[arg(long)]
+        /// Asks for the deletion; does not authorize it. At a terminal you
+        /// confirm by typing the model's name. Without one, pass --yes (a
+        /// downloaded file) or --yes --delete-imported-original (an imported
+        /// original); otherwise nothing is changed.
+        #[arg(long, visible_alias = "delete-file", conflicts_with = "keep_file")]
         delete: bool,
+        /// Remove only the catalog entry and keep the file where it is.
+        ///
+        /// The default without --delete, made explicit. Never touches the
+        /// file, whatever it is.
+        #[arg(long)]
+        keep_file: bool,
+        /// Confirm the deletion without asking. Requires --delete.
+        ///
+        /// Authorizes deleting the file of a model Lightweight downloaded, and
+        /// nothing more: it does not authorize deleting an imported model's
+        /// file, which is refused unless --delete-imported-original is also
+        /// given. Every other safety check still applies (the loaded model, a
+        /// file another entry shares, a symbolic link, a file whose size has
+        /// changed, a missing drive).
+        #[arg(long, requires = "delete")]
+        yes: bool,
+        /// Also authorize deleting an imported model's file. Requires --delete
+        /// and --yes.
+        ///
+        /// An imported file is your own original: Lightweight referenced it
+        /// where it was and never made a copy, so deleting it destroys it.
+        /// This flag is the only non-interactive way to authorize that.
+        ///
+        /// Works only on the machine running the gateway, which is where this
+        /// command always runs. The gateway refuses to delete an imported
+        /// original for any request from another machine or through a proxy,
+        /// whatever API key it carries; from there, remove the model from the
+        /// list instead.
+        #[arg(long, requires_all = ["delete", "yes"])]
+        delete_imported_original: bool,
     },
 }
 
@@ -548,8 +687,42 @@ fn models_command(cli: &Cli, out: &mut String, action: &ModelsAction) -> Result<
                 out, &paths, port, &mut store, model, alias,
             ))?;
         }
-        ModelsAction::Remove { id, delete } => {
-            models::remove(out, &mut store, id, *delete)?;
+        ModelsAction::Remove {
+            id,
+            delete,
+            // Declared only so the parser can refuse it beside --delete; it
+            // asks for exactly what leaving --delete out does.
+            keep_file: _,
+            yes,
+            delete_imported_original,
+        } => {
+            use std::io::IsTerminal as _;
+            let options = models::RemoveOptions {
+                delete: *delete,
+                yes: *yes,
+                delete_imported_original: *delete_imported_original,
+                json: cli.json,
+            };
+            // Someone can be asked only when both what they type and where the
+            // question appears are a terminal; stdout may be piped to a file.
+            let stdin = std::io::stdin();
+            let interactive = stdin.is_terminal() && std::io::stderr().is_terminal();
+            let mut input = stdin.lock();
+            let mut prompt = std::io::stderr();
+            let port = models::configured_port(&paths);
+            runtime()?.block_on(models::remove_command(
+                out,
+                &paths,
+                port,
+                &mut store,
+                id,
+                &options,
+                models::Terminal {
+                    interactive,
+                    input: &mut input,
+                    prompt: &mut prompt,
+                },
+            ))?;
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -564,13 +737,17 @@ fn key_command(cli: &Cli, out: &mut String, action: &KeyAction) -> Result<ExitCo
             name,
             per_minute,
             per_day,
+            scope,
         } => {
             let limit = lightweight_store::RateLimit {
                 per_minute: *per_minute,
                 per_day: *per_day,
             };
+            // Least privilege when nothing was asked for: a key that can only
+            // chat is the safe thing to hand out by accident.
+            let chosen = scope.map_or(lightweight_store::KeyScope::Inference, ScopeArg::scope);
             let (record, full) = store
-                .create(name.as_deref().unwrap_or(""), limit)
+                .create(name.as_deref().unwrap_or(""), limit, chosen)
                 .map_err(serve::describe)?;
             if cli.json {
                 render_json(
@@ -580,6 +757,8 @@ fn key_command(cli: &Cli, out: &mut String, action: &KeyAction) -> Result<ExitCo
                         "name": record.name,
                         "prefix": record.prefix,
                         "created_at": record.created_at,
+                        "scope": record.effective_scope(),
+                        "legacy": record.is_legacy(),
                         "key": full,
                     }),
                 );
@@ -599,20 +778,60 @@ fn key_command(cli: &Cli, out: &mut String, action: &KeyAction) -> Result<ExitCo
                 if !record.name.is_empty() {
                     line!(out, "  name   {}", record.name);
                 }
+                line!(out, "  scope  {chosen}: {}", scope_summary(chosen));
+                if scope.is_none() {
+                    line!(
+                        out,
+                        "         (inference is the default; for a key that can manage models, \
+                         use `hermes key create --scope admin`)"
+                    );
+                }
+                line!(out);
                 line!(
                     out,
                     "Set HERMES_API_KEY on the agent, or pass it as the OpenAI api_key."
+                );
+                line!(
+                    out,
+                    "Clients send it as `Authorization: Bearer <key>` to the gateway's /v1 base URL."
+                );
+                line!(
+                    out,
+                    "A gateway already running picks it up when restarted (keys created in the panel apply at once)."
                 );
             }
         }
         KeyAction::List => {
             let keys = store.list().map_err(serve::describe)?;
             if cli.json {
-                render_json(out, &keys);
+                // The stored record, plus the scope it is *enforced* at and
+                // whether that scope was ever chosen. Overwriting `scope`
+                // matters: a legacy record has none on disk, and a script must
+                // not read "no scope" as "no access".
+                let rows: Vec<serde_json::Value> = keys
+                    .iter()
+                    .map(|record| {
+                        let mut row = serde_json::to_value(record).unwrap_or_default();
+                        if let Some(object) = row.as_object_mut() {
+                            object.insert(
+                                "scope".into(),
+                                serde_json::json!(record.effective_scope()),
+                            );
+                            object.insert("legacy".into(), serde_json::json!(record.is_legacy()));
+                        }
+                        row
+                    })
+                    .collect();
+                render_json(out, &rows);
             } else if keys.is_empty() {
+                line!(out, "No API keys. Create one with:");
                 line!(
                     out,
-                    "No API keys. Create one with `hermes key create --name <label>`."
+                    "  hermes key create --name <label>                  # inference: an app or agent that only chats"
+                );
+                line!(
+                    out,
+                    "  hermes key create --name <label> --scope admin    # admin: also manages models, e.g. a Router"
                 );
             } else {
                 for record in &keys {
@@ -622,7 +841,24 @@ fn key_command(cli: &Cli, out: &mut String, action: &KeyAction) -> Result<ExitCo
                     } else {
                         &record.name
                     };
-                    line!(out, "{}  {}  {label}  {limit}", record.id, record.prefix);
+                    line!(
+                        out,
+                        "{}  {}  {:<16}  {label}  {limit}",
+                        record.id,
+                        record.prefix,
+                        scope_label(record)
+                    );
+                }
+                if keys.iter().any(lightweight_store::ApiKeyRecord::is_legacy) {
+                    line!(out);
+                    line!(
+                        out,
+                        "Keys marked (legacy) were created before permissions and keep full access."
+                    );
+                    line!(
+                        out,
+                        "Choose one with `hermes key scope <id> inference` or `hermes key scope <id> admin`."
+                    );
                 }
             }
         }
@@ -637,6 +873,33 @@ fn key_command(cli: &Cli, out: &mut String, action: &KeyAction) -> Result<ExitCo
                 );
             } else {
                 line!(out, "No key with id {id}.");
+            }
+        }
+        KeyAction::Scope { id, scope } => {
+            let chosen = scope.scope();
+            let found = store.set_scope(id, chosen).map_err(serve::describe)?;
+            if cli.json {
+                render_json(
+                    out,
+                    &serde_json::json!({
+                        "updated": found,
+                        "id": id,
+                        "scope": chosen,
+                        "legacy": false,
+                    }),
+                );
+            } else if found {
+                line!(out, "Key {id} is now {chosen}: {}.", scope_summary(chosen));
+                line!(
+                    out,
+                    "A gateway already running keeps the old scope until restarted; change it in \
+                     the panel to apply it at once."
+                );
+            } else {
+                line!(out, "No key with id {id}.");
+            }
+            if !found {
+                return Ok(ExitCode::FAILURE);
             }
         }
     }
@@ -868,6 +1131,7 @@ fn run(
             concurrency,
             web_root,
             behind_proxy,
+            no_local_trust,
         } => {
             // Only this command needs an async runtime, so it is built here
             // rather than wrapping every command in one.
@@ -901,6 +1165,7 @@ fn run(
                 // would rather not carry it on the command line. Any non-empty
                 // value other than `0`/`false` counts as set.
                 behind_proxy: *behind_proxy || env_flag("HERMES_BEHIND_PROXY"),
+                no_local_trust: *no_local_trust || env_flag("HERMES_NO_LOCAL_TRUST"),
                 concurrency: *concurrency,
                 web_root: web_root.clone(),
             }))?;

@@ -4,6 +4,42 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- **An undeclared proxy or tunnel no longer makes callers "this machine".** A
+  loopback request carrying any forwarding header (`CF-Connecting-IP`,
+  `X-Forwarded-For`, `Forwarded`, `Via`, …) is treated as another machine with
+  or without `--behind-proxy`. Before, a tunnel pointed at a gateway started
+  without the flag gave every caller key-free panel access, and with any valid
+  key the machine-only controls. A gateway with **no** key now refuses such
+  requests outright (`403 proxy_requires_key`).
+- **DNS rebinding.** A loopback request addressed to a foreign dotted host name
+  is treated as another machine (`403 host_not_allowed` on a keyless gateway).
+  The same-origin check alone could not catch it, because a rebinding page's
+  `Origin` and `Host` agree. `localhost`, `*.localhost`, IP literals and
+  single-label names keep working.
+- **`--no-local-trust`** (`HERMES_NO_LOCAL_TRUST=1`): treat no request as this
+  machine, for hosts reached through SSH port forwarding, TCP-mode tunnels or
+  WARP, which add no header. Requires a key.
+- **Key scopes survive a downgrade.** Scopes are mirrored in a top-level
+  `scopes` map that v0.9.0 preserves when it rewrites the key file, so an
+  inference-only key no longer comes back as a legacy (administrative) key
+  after a downgrade and re-upgrade. Older versions still do not *enforce*
+  scopes; see `docs/KEY_SCOPES.md` for the downgrade and rotation procedure.
+- **Deleting a model that was just loaded.** The loaded model is now read
+  under the model-operation lock, closing a window in which a load finishing
+  at the same moment could have its file deleted under the engine.
+- The CLI talks to the local gateway without any configured HTTP proxy.
+- **Known boundary: a Router on the same machine as its node.** Over
+  `127.0.0.1` the node treats the Router as this machine, so placement works
+  whatever the node key's scope. To make the scope apply, point the Router at
+  the node's network address, or run the node with `--no-local-trust`. Both
+  are tested end to end. The desktop app inherits `HERMES_NO_LOCAL_TRUST` from
+  its environment; leave it unset there.
+
+See `docs/REMOTE_ACCESS.md`.
+
+
 ### Added
 
 - **A model storage location.** Models → *Add a model* now ends with a
@@ -30,20 +66,77 @@ All notable changes to this project are documented in this file.
   page says it is on the gateway's machine. The file is still registered and
   hashed where it lies, never copied.
 
-- **Model actions menu and Delete model.** The ⋮ button at the end of each
-  installed model's row in the Models table opens a menu with **Model
-  settings** (the model's detail card: alias, load options, Load/Unload) and
-  **Delete model**. Deleting asks first, naming the model and saying what
-  happens to its file. A downloaded model is removed and its file deleted. An
-  imported model is only removed from the list, and its original file is kept:
-  Lightweight never deletes a file it did not download. A loaded model must be
-  unloaded first, and removal waits for a running download, import or load.
-  Nothing is unloaded or cancelled for you. The menu and dialog work from the
-  keyboard and stay inside the window at its smallest size, in light and dark.
-  `DELETE /api/v1/models/{id}` now also reports `file` (`deleted`, `kept` or
-  `already_missing`) and `path`.
+- **Model actions menu, Delete model and Remove from list.** The ⋮ button at
+  the end of each installed model's row opens **Model settings**, **Remove from
+  list…** and **Delete model…**. *Delete model* removes the model **and its file
+  from disk**, for downloaded and imported models alike, after a confirmation
+  that names the model, shows the file's path and says the file will be
+  permanently deleted. For an imported model the dialog says plainly that the
+  file is the user's own original, which Lightweight never copied, and that
+  it can only be deleted on the computer running the gateway: from any other
+  machine, through a proxy, or with any API key, the gateway refuses with 403
+  `imported_file_local_only` and nothing changes (removing it from the list
+  still works from anywhere; a downloaded model's file can be deleted with an
+  administrative key from anywhere). *Remove from
+  list* is a separate operation that keeps the file and says so. A loaded model
+  must be unloaded first, and removal waits for a running download, import or
+  load: nothing is unloaded or cancelled for you. A symbolic link, a directory,
+  a file whose size changed, a file another model also uses, a path that is not
+  the one confirmed, and a folder that is not there (an unplugged drive) are all
+  refused before anything changes. The file is deleted through the folder and
+  file that were checked, never by looking its path up again, so a folder on
+  the path swapped for a link, or the file replaced, in the instant between
+  check and delete is refused (`model_file_replaced`) instead of redirecting
+  the delete; the narrow residual race on each platform is documented. The
+  file is deleted before the entry is
+  removed, so a file is never left behind without its entry; if the catalog
+  then cannot be saved, the outcome says so and deleting again finishes the
+  job. `DELETE /api/v1/models/{id}` takes `delete_file`, `confirm_imported_file`
+  and `expected_path` (a precondition, never used to find a file) and reports
+  `file`, `path`, `imported` and `operation`. See `docs/MODEL_REMOVAL.md`.
+
+- **Inference-only and administrative API keys.** Every named key now has a
+  scope. An *inference-only* key can list models and use chat and completions
+  (`/v1/*` and `/api/v1/chat/completions`) and nothing else; an
+  *administrative* key can also download, import, load, unload, rename and
+  delete models and reach the rest of the control API. Every `/api/v1` route
+  except chat requires an administrative key, enforced in the gateway itself;
+  a refused key gets 403 `insufficient_scope`. Creating, revoking and changing
+  keys, the bind configuration and the storage location remain possible only
+  from the gateway's own machine, whatever the key. The Access screen explains
+  the two kinds side by side on a fresh install, asks which one each new key
+  is, and badges every key. `hermes key create --scope inference|admin`,
+  `hermes key scope <id> <scope>` and `PUT /api/v1/gateway/keys/{id}/scope` are
+  new. See `docs/KEY_SCOPES.md`.
 
 ### Changed
+
+- **Existing API keys after upgrading.** Keys created before scopes existed
+  are listed as *admin (legacy)* and keep exactly the access they had: nothing
+  is removed and nothing is added. The key file is not rewritten until the
+  operator chooses a scope for them. New keys are **inference-only unless
+  `--scope admin` (or Administrative in the panel) is chosen**, so a script that
+  creates a key for a Router doing placement, or for a Prometheus scraper of
+  `/metrics`, must now ask for an admin key. The static `--api-key` keeps full
+  access. Downgrading to v0.9.0 or earlier ignores scopes, so every key there
+  regains full model management. See `docs/KEY_SCOPES.md`.
+
+- **`/props` gives the model's path only to administrative access.** The
+  context (`default_generation_settings.n_ctx`), `total_slots` and
+  `build_info` still answer for every caller, so llama.cpp-style clients that
+  size prompts from `/props` are unaffected. `model_path` and the engine's own
+  properties are now omitted for an inference-only key, exactly as they
+  already were for an unauthenticated caller.
+
+- **`hermes models remove` deletes safely.** `--delete` (also `--delete-file`)
+  now deletes the file before removing the entry, exits non-zero when it cannot,
+  and needs confirmation: typed at a terminal, or `--yes` in a script, which
+  authorizes deleting a downloaded file only. An imported original additionally
+  needs `--delete-imported-original`. With no flag (or `--keep-file`) the
+  command still removes only the entry and says the file was kept. When a
+  gateway serving the profile is running, the removal goes through it, so its
+  loaded-model and busy checks apply; the CLI no longer rewrites the catalog
+  behind it.
 
 - **Add a model is reorganised.** The card now opens with the shared
   *Alias (optional)* field, then *Direct .gguf link* and *Import a file already

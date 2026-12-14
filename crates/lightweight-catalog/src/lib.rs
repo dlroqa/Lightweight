@@ -25,7 +25,9 @@ pub mod error;
 pub mod hf;
 pub mod install;
 pub mod manifest;
+mod pinned;
 pub mod record;
+pub mod removal;
 pub mod storage;
 pub mod store;
 
@@ -34,5 +36,6 @@ pub use error::CatalogError;
 pub use install::{AddModel, InstallProgress, Installer, Plan, Scanned, read_header};
 pub use manifest::CatalogModel;
 pub use record::{InstalledModel, Integrity, Source};
+pub use removal::{FileAction, FileState, Origin, Removal, RemovalRequest, RemovedFile};
 pub use storage::{Destination, StorageProblem};
 pub use store::CatalogStore;

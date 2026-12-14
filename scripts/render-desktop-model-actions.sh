@@ -2,13 +2,15 @@
 # The Models table's row actions menu and delete confirmation, in the real
 # desktop app.
 #
-# Builds what a checkout's app needs, writes eight small valid GGUF files (each
-# a different size, so the catalog sees eight different models), makes a
+# Builds what a checkout's app needs, writes twelve small valid GGUF files
+# (each a different size, so the catalog sees twelve different models: six per
+# theme, four downloaded and two imported), makes a
 # throwaway certificate authority for this run, and runs
 # `e2e/desktop-model-actions.mjs`: the Electron app starts its own Gateway,
-# models are downloaded by that Gateway from a host the test controls (and one
-# is imported), and each is then removed through the panel's own menu and
-# dialog. See the test's header for what is checked.
+# models are downloaded by that Gateway from a host the test controls (and two
+# are imported), and each is then removed through the panel's own menu and
+# dialog — deleted, removed from the list only, or refused. See the test's
+# header for what is checked.
 #
 # TLS verification is not relaxed: the Gateway is pointed at this run's CA with
 # SSL_CERT_FILE, for the Gateway process only.
@@ -47,7 +49,7 @@ echo "== build =="
 cargo build -p lightweight-cli --bin hermes
 FIXTURE_DIR="$WORK/fixtures"
 mkdir -p "$FIXTURE_DIR"
-for n in 1 2 3 4 5 6 7 8; do
+for n in $(seq 1 12); do
   cargo run -q -p lightweight-gguf --features fixtures --example write_fixture -- "$FIXTURE_DIR/f$n.gguf" "$n"
 done
 if [ ! -f frontend/dist/index.html ]; then

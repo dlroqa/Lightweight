@@ -299,6 +299,35 @@ Two separate trust boundaries:
   `Bearer no-key-required` is accepted.
 - **Router to node:** each node's own key, sent on probes and on requests.
 
+**Which scope a node key needs** (see [KEY_SCOPES.md](KEY_SCOPES.md)). Routing —
+probing `/v1/capabilities` and forwarding `/v1/chat/completions` and
+`/v1/completions` — needs only an **inference** key; create one on the node with
+`hermes key create --name router`. [Placement](#placement) loads models through
+the node's control API (`/api/v1/models`, `/api/v1/models/{id}/load`,
+`/api/v1/jobs/{id}`) and so needs an **administrative** key
+(`hermes key create --name router --scope admin`). A node that answers placement
+with `403 insufficient_scope` is recorded as a failed load with reason
+`load_rejected` and code `insufficient_scope`, and the router logs "the node key
+for <node> is inference-only; placement needs an administrative key". Give a node
+an administrative key only if a route places models on it. Keys created before
+scopes existed keep full access ("legacy") until a scope is chosen for them.
+Routing is unaffected by such a refusal and no load job is started on the
+node; the deployment's `last_result` in `GET /api/router/v1/placement` carries
+`code: "insufficient_scope"` until the key is widened (`hermes key scope <id>
+admin` on the node takes effect at once) and the next pass loads the model. A
+missing, invalid or revoked node key instead fails the `/v1/capabilities` probe
+with `401`, which marks the node unhealthy and removes it from routing.
+
+A node on the **same machine** as the Router, reached over `127.0.0.1`, sees
+the Router as a program on that machine (see
+[REMOTE_ACCESS.md](REMOTE_ACCESS.md)): its `/api/v1` control surface needs no
+key at all, so the node key's scope does not limit placement there. To make
+the scope apply, point the Router at the node's network address
+(`hermes serve --host 127.0.0.1 --host <address>`, node `url`
+`http://<address>:<port>`), or start the node with `--no-local-trust` and an
+API key. Both configurations are tested end to end; see
+[REMOTE_ACCESS.md](REMOTE_ACCESS.md#a-router-on-the-same-machine-as-its-node).
+
 Request headers are forwarded by name only. Upstream, a request carries
 `Content-Type`, `Accept`, `X-Request-Id`, and the node's own `Authorization`.
 The client's `Authorization`, its cookies, its session header and any other

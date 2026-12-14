@@ -27,6 +27,7 @@ use crate::catalog::Catalog;
 use crate::jobs::{Job, JobKind, JobState, Subject};
 use crate::manager::{self, LoadOptions, ManagerError, ModelManager};
 use crate::routes::authorize;
+use crate::scheduler::PeerKey;
 use crate::state::GatewayState;
 use crate::system::Probed;
 
@@ -506,19 +507,53 @@ pub async fn unload(State(state): State<Arc<GatewayState>>, headers: HeaderMap) 
 }
 
 /// Query for `DELETE /api/v1/models/{id}`.
+///
+/// Every field is a flag or a precondition. Nothing here can name a file to
+/// delete: the only path ever deleted is the one the catalog record names, so
+/// a remote caller cannot turn this endpoint into "delete any file the gateway
+/// can reach".
 #[derive(Debug, Default, Deserialize)]
 pub struct RemoveQuery {
-    /// Also delete the file. Only ever applies to a model we downloaded.
+    /// Delete the model's file as well as its record. Absent or `false` is a
+    /// catalog-only removal: the record goes and the file is left exactly as
+    /// it is, and the answer says so (`"file": "kept"`).
     #[serde(default)]
     pub delete_file: bool,
+    /// The caller has shown the user that this model was *imported* — the file
+    /// is their own original, never copied — and the user confirmed deleting
+    /// it. A separate flag on purpose: an older client's `delete_file=true`
+    /// only ever meant a file Lightweight downloaded, and must not be enough
+    /// to destroy an imported original. Ignored for downloaded models.
+    ///
+    /// Necessary, not sufficient: an imported original is only deleted for a
+    /// request from this machine (`imported_file_local_only`, 403, otherwise).
+    #[serde(default)]
+    pub confirm_imported_file: bool,
+    /// The path the caller showed the user. A precondition only: the removal
+    /// is refused (`model_path_changed`) unless the record still names exactly
+    /// this path, so a confirmation given for one file cannot be applied to
+    /// another. Never used to find a file.
+    #[serde(default)]
+    pub expected_path: Option<PathBuf>,
 }
 
 /// `DELETE /api/v1/models/{id}`.
+///
+/// `?delete_file=true` deletes the model: its file, then its record. Without
+/// it, the record alone goes. See `docs/MODEL_REMOVAL.md` for every refusal
+/// and for the one outcome that is neither success nor "nothing changed".
+///
+/// Deleting an *imported* model's file also needs the request to come from
+/// this machine. "This machine" is decided exactly as it is for keys, the bind
+/// addresses and the storage location — [`PeerKey::is_local`], which honours a
+/// trusted proxy's forwarded client address — so there is one answer to that
+/// question, not two.
 pub async fn remove(
     State(state): State<Arc<GatewayState>>,
     Path(id): Path<String>,
     axum::extract::Query(query): axum::extract::Query<RemoveQuery>,
     headers: HeaderMap,
+    peer: PeerKey,
 ) -> Response {
     if let Some(refusal) = authorize(&state, &headers) {
         return refusal;
@@ -527,37 +562,76 @@ pub async fn remove(
         return no_manager();
     };
 
-    let resident = state.catalog.resident().await;
+    let (file, operation) = if query.delete_file {
+        (
+            manager::FileAction::Delete {
+                imported_confirmed: query.confirm_imported_file,
+            },
+            RemovalOperation::Delete,
+        )
+    } else {
+        (manager::FileAction::Keep, RemovalOperation::CatalogOnly)
+    };
+    let request = manager::RemovalRequest {
+        file,
+        origin: if peer.is_local() {
+            manager::Origin::SameMachine
+        } else {
+            manager::Origin::Remote
+        },
+        expected_path: query.expected_path.as_deref(),
+    };
+
+    // The loaded model is read under the operation lock, not here: a load
+    // finishing between a read here and the lock would otherwise go unseen.
     match manager
-        .remove(&id, query.delete_file, resident.as_ref().map(|m| &m.id))
+        .remove_unless_resident(&id, request, &state.catalog)
         .await
     {
-        // What is reported is what the manager actually did, not the same
+        // What is reported is what the removal actually did, not the same
         // predicate evaluated a second time here. Two copies of "was this file
-        // ours to delete?" are two answers waiting to disagree.
+        // deleted?" are two answers waiting to disagree.
         //
-        // `file` and `path` say what became of the file and where it is, so a
-        // caller can tell "kept because it was imported" from "kept because it
-        // was not asked" without a second request. Typed, not `json!`: the path
-        // is a `PathBuf`, which `json!` would unwrap (see `ListBody`).
+        // `file` and `path` say what became of the file and where it is, and
+        // `operation` says which of the two operations was asked for, so a
+        // catalog-only removal can never be read as a deletion. Typed, not
+        // `json!`: the path is a `PathBuf`, which `json!` would unwrap (see
+        // `ListBody`).
         Ok(removal) => axum::Json(RemovalReport {
+            imported: lightweight_catalog::removal::is_imported(&removal.model),
             removed: removal.model.id,
-            file_deleted: removal.file_deleted,
+            file_deleted: removal.file == manager::RemovedFile::Deleted,
             file: removal.file,
             path: removal.model.path,
+            operation,
         })
         .into_response(),
         Err(err) => error_response(&err),
     }
 }
 
+/// Which of the two removals was asked for.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RemovalOperation {
+    /// Delete the model: its file and its record.
+    Delete,
+    /// Forget the record; the file is left where it is.
+    CatalogOnly,
+}
+
 /// The answer to `DELETE /api/v1/models/{id}`.
 #[derive(Debug, Serialize)]
 struct RemovalReport {
     removed: String,
+    /// Whether the file is gone because of this request. The same as
+    /// `file == "deleted"`; kept because the API has always said it.
     file_deleted: bool,
     file: manager::RemovedFile,
     path: PathBuf,
+    /// Whether the model was imported, so the file was the user's own.
+    imported: bool,
+    operation: RemovalOperation,
 }
 
 /// One address this gateway is answering on.

@@ -79,6 +79,11 @@ pub struct ServeOptions {
     /// trusts the proxy's `CF-Connecting-IP` so a remote caller is not treated
     /// as local. Off by default; a plain loopback gateway is unchanged.
     pub behind_proxy: bool,
+    /// No request is treated as coming from this machine (`--no-local-trust`).
+    /// Like `--behind-proxy` it turns on API-key auth on a loopback bind and
+    /// refuses to start without a credential: a gateway that trusts nobody
+    /// locally and has no key would admit everyone.
+    pub no_local_trust: bool,
     /// Requests the gateway may run at once, or `auto`.
     ///
     /// One number, not two: it sizes the engine's slots *and* the gateway's
@@ -280,7 +285,7 @@ pub async fn run(options: ServeOptions) -> Result<(), String> {
     // saying "this is exposed, through the tunnel." Both load the named-key
     // store; a plain loopback bind loads nothing, so its local clients keep
     // needing no key.
-    let expose_auth = exposed || options.behind_proxy;
+    let expose_auth = exposed || options.behind_proxy || options.no_local_trust;
     let named_keys = if expose_auth {
         lightweight_store::ApiKeyStore::new(paths.api_keys_file())
             .list()
@@ -289,6 +294,7 @@ pub async fn run(options: ServeOptions) -> Result<(), String> {
         Vec::new()
     };
     let auth = finalize_auth(&bind_ips, static_key, named_keys, options.behind_proxy)?;
+    require_key_without_local_trust(&auth, options.no_local_trust)?;
 
     // With a fixed port every listener binds its own address unchanged. With
     // `auto`, the first bind asks the kernel for a free port (0) and the rest
@@ -389,6 +395,7 @@ pub async fn run(options: ServeOptions) -> Result<(), String> {
                 // A trusted proxy fronts a loopback bind: honour its forwarded
                 // client IP, and reload named keys when they change at runtime.
                 trust_forwarded: options.behind_proxy,
+                no_local_trust: options.no_local_trust,
                 manages_keys: expose_auth,
                 // What the engine confirmed it is running, where one was
                 // loaded, rather than what was asked for. The two agree unless
@@ -478,10 +485,11 @@ pub async fn run(options: ServeOptions) -> Result<(), String> {
     println!(
         "  auth     {}",
         if state.config.auth.is_enabled() {
-            if options.behind_proxy {
-                "api key required (behind a trusted proxy)"
-            } else {
-                "api key required"
+            match (options.behind_proxy, options.no_local_trust) {
+                (true, true) => "api key required (behind a trusted proxy; no local trust)",
+                (true, false) => "api key required (behind a trusted proxy)",
+                (false, true) => "api key required (no local trust)",
+                (false, false) => "api key required",
             }
         } else {
             "disabled (loopback only)"
@@ -1286,6 +1294,31 @@ fn finalize_auth(
     Ok(auth)
 }
 
+/// Refuse `--no-local-trust` without a credential.
+///
+/// A gateway that treats no caller as this machine and has no key would admit
+/// every caller with full access — the opposite of what the flag is for.
+fn require_key_without_local_trust(auth: &AuthPolicy, no_local_trust: bool) -> Result<(), String> {
+    if no_local_trust && !auth.is_enabled() {
+        return Err(no_local_trust_without_key());
+    }
+    Ok(())
+}
+
+/// Explain a refusal to run with `--no-local-trust` and no key.
+fn no_local_trust_without_key() -> String {
+    let mut message = String::from(
+        "--no-local-trust treats every request as coming from another machine, so an API key \
+         is required.\n\n  Mint one:\n\n    hermes key create --name <label> --scope admin\n",
+    );
+    if let Ok(suggestion) = lightweight_gateway::auth::generate_key() {
+        message.push_str(&format!(
+            "\n  or set a static key for the whole gateway:\n\n    export {API_KEY_ENV}={suggestion}\n"
+        ));
+    }
+    message
+}
+
 /// Explain a refusal to run behind a proxy without a key.
 ///
 /// `--behind-proxy` says a tunnel or reverse proxy will publish this loopback
@@ -1332,6 +1365,7 @@ mod tests {
             port_explicit,
             api_key: None,
             behind_proxy: false,
+            no_local_trust: false,
             concurrency: Concurrency::Auto,
             web_root: None,
         }
@@ -1660,6 +1694,21 @@ mod tests {
         let auth = finalize_auth(&loopback, Some("k".to_owned()), Vec::new(), true)
             .expect("a key satisfies the requirement");
         assert!(auth.is_enabled(), "the key must turn auth on");
+    }
+
+    #[test]
+    fn no_local_trust_without_a_key_is_refused() {
+        let loopback = [IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)];
+        let open = finalize_auth(&loopback, None, Vec::new(), false).expect("open");
+        let err = require_key_without_local_trust(&open, true)
+            .expect_err("trusting nobody with no key must be refused");
+        assert!(err.contains("--no-local-trust"), "{err}");
+        assert!(err.contains("hermes key create"), "{err}");
+        // Without the flag nothing changes, and with a key it starts.
+        assert!(require_key_without_local_trust(&open, false).is_ok());
+        let keyed =
+            finalize_auth(&loopback, Some("k".to_owned()), Vec::new(), false).expect("keyed");
+        assert!(require_key_without_local_trust(&keyed, true).is_ok());
     }
 
     #[test]

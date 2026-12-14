@@ -27,8 +27,10 @@ import type {
   GatewayBindConfig,
   StorageLocation,
   ApiKeyLimit,
+  KeyScope,
   ModelDetail,
   PinnedModel,
+  RemovalOptions,
   RemovalReport,
   CatalogRow,
   Remedy,
@@ -225,11 +227,20 @@ export const api = {
     request<{ unloaded: string | null }>("/api/v1/models/unload", {
       method: "POST",
     }),
-  removeModel: (id: string, deleteFile: boolean) =>
-    request<RemovalReport>(
-      `/api/v1/models/${encodeURIComponent(id)}?delete_file=${deleteFile}`,
+  /**
+   * Delete a model (`deleteFile: true`: its file and its entry) or remove it
+   * from the list only (`deleteFile: false`). Only the catalog's own record
+   * decides which file; `expectedPath` is a precondition the Gateway checks.
+   */
+  removeModel: (id: string, options: RemovalOptions) => {
+    const query = new URLSearchParams({ delete_file: String(options.deleteFile) });
+    if (options.deleteFile && options.confirmImportedFile) query.set("confirm_imported_file", "true");
+    if (options.expectedPath) query.set("expected_path", options.expectedPath);
+    return request<RemovalReport>(
+      `/api/v1/models/${encodeURIComponent(id)}?${query.toString()}`,
       { method: "DELETE" },
-    ),
+    );
+  },
   /**
    * Set, rename or clear (`null`) a model's alias. `id` may be the catalog id
    * or the current alias. Nothing is reloaded.
@@ -316,7 +327,7 @@ export const api = {
 
   keys: () =>
     request<ListBody<ApiKeyView>>("/api/v1/gateway/keys").then((body) => body.data),
-  createKey: (body: { name?: string; limit?: ApiKeyLimit }) =>
+  createKey: (body: { name?: string; limit?: ApiKeyLimit; scope?: KeyScope }) =>
     request<CreatedKey>("/api/v1/gateway/keys", {
       method: "POST",
       body: JSON.stringify(body),
@@ -330,6 +341,12 @@ export const api = {
     request<{ updated: boolean }>(
       `/api/v1/gateway/keys/${encodeURIComponent(id)}/limit`,
       { method: "PUT", body: JSON.stringify(limit) },
+    ),
+  /** Choose what a key may do. Machine-only, like every key write. */
+  setKeyScope: (id: string, scope: KeyScope) =>
+    request<{ updated: boolean; id: string; scope: KeyScope; legacy: boolean }>(
+      `/api/v1/gateway/keys/${encodeURIComponent(id)}/scope`,
+      { method: "PUT", body: JSON.stringify({ scope }) },
     ),
   gatewayConfig: () => request<GatewayBindConfig>("/api/v1/gateway/config"),
   saveGatewayConfig: (body: { hosts: string[]; port: number | null }) =>

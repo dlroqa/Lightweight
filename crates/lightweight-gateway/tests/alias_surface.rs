@@ -471,22 +471,37 @@ async fn removing_a_model_retires_its_alias() {
 }
 
 #[tokio::test]
-async fn removing_an_imported_model_never_deletes_the_users_file() {
+async fn removing_an_imported_model_by_its_alias_never_deletes_the_users_file_unconfirmed() {
     ensure_provider();
     let f = fixture("remove-imported").await;
+    f.server.alias(&f.fast, Some("Fast")).await;
     let path = f.dir.path().join(FAST_FILE);
     let before = std::fs::read(&path).expect("the fixture");
 
-    // Asked to delete the file, and refused quietly: the file was imported, so
-    // it is the user's. The answer says so, and where the file still is.
+    // `delete_file=true` alone — all an older client ever sent, meaning "the
+    // file we downloaded" — is refused for an imported original, and nothing
+    // changes: the user's own file needs its own, separately named consent.
     let (status, body) = f
         .server
-        .delete(&format!("/api/v1/models/{}?delete_file=true", f.fast))
+        .delete("/api/v1/models/Fast?delete_file=true")
         .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(
+        body["error"]["code"], "imported_file_confirmation_required",
+        "{body}"
+    );
+    assert_eq!(std::fs::read(&path).expect("still there"), before);
+    assert_eq!(f.server.row(&f.fast).await["alias"], "Fast");
+
+    // Catalog-only removal through the alias: the record and its alias go,
+    // the file stays, and the answer says so in as many words.
+    let (status, body) = f.server.delete("/api/v1/models/Fast").await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["removed"], f.fast.as_str());
     assert_eq!(body["file_deleted"], false);
     assert_eq!(body["file"], "kept");
+    assert_eq!(body["operation"], "catalog_only");
+    assert_eq!(body["imported"], true);
     // Canonical on both sides: macOS reaches its temporary directory through
     // a symlink, and the catalog may record either spelling.
     assert_eq!(
