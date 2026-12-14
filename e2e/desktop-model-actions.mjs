@@ -273,7 +273,7 @@ async function scenario({ app, page, host, at, theme, fixtures }) {
     return [path, await byAlias(alias)];
   }
   const [minePath, mine] = await importFile(`mine-${theme}.gguf`, mineBytes, "Mine");
-  const [listedPath, listed] = await importFile(`listed-${theme}.gguf`, listedBytes, `Listed-${theme}`);
+  const [listedPath, listed] = await importFile(`listed-${theme}.gguf`, listedBytes, `Listing-${theme}`);
   if (!check(spark && keeper && stuck && linked && mine && listed, T("six models are installed: four downloaded, two imported"))) return;
   check(spark.source?.kind === "link" && mine.source?.kind === "import", T(`the catalog records where each came from (${spark.source?.kind}, ${mine.source?.kind})`));
 
@@ -587,7 +587,7 @@ async function scenario({ app, page, host, at, theme, fixtures }) {
   check((await sha(listedPath)) === fingerprints.get(listedPath), T("another imported file beside it is untouched"));
 
   // --- 8b. Remove from list: the file stays -------------------------------------------
-  const listedAlias = `Listed-${theme}`;
+  const listedAlias = `Listing-${theme}`;
   await openDialog(listedAlias, "Remove from list…");
   const listTitle = (await dialog.getByRole("heading").innerText()).trim();
   check(listTitle === `Remove “${listedAlias}” from the list?`, T(`the list-only dialog says what it does (“${listTitle}”)`));

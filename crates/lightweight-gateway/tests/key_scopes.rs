@@ -678,7 +678,7 @@ impl Gateway {
             .await
             .expect("register the fixture");
 
-        let paths = lightweight_system_info::DataPaths::rooted_at(&dir.path().join("data"));
+        let paths = lightweight_system_info::DataPaths::rooted_at(dir.path().join("data"));
         paths.create_all().expect("create data dirs");
         let store = ApiKeyStore::new(paths.api_keys_file());
         let mint = |name: &str, scope: KeyScope| {
