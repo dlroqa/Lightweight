@@ -795,7 +795,7 @@ fn authorize_deletion(
     preview: &Preview,
     named: &str,
     options: &RemoveOptions,
-    mut terminal: Terminal<'_>,
+    terminal: Terminal<'_>,
 ) -> Result<bool, Failure> {
     let model = &preview.model;
     if options.yes {
