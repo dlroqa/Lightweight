@@ -4,6 +4,36 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- **An undeclared proxy or tunnel no longer makes callers "this machine".** A
+  loopback request carrying any forwarding header (`CF-Connecting-IP`,
+  `X-Forwarded-For`, `Forwarded`, `Via`, …) is treated as another machine with
+  or without `--behind-proxy`. Before, a tunnel pointed at a gateway started
+  without the flag gave every caller key-free panel access, and with any valid
+  key the machine-only controls. A gateway with **no** key now refuses such
+  requests outright (`403 proxy_requires_key`).
+- **DNS rebinding.** A loopback request addressed to a foreign dotted host name
+  is treated as another machine (`403 host_not_allowed` on a keyless gateway).
+  The same-origin check alone could not catch it, because a rebinding page's
+  `Origin` and `Host` agree. `localhost`, `*.localhost`, IP literals and
+  single-label names keep working.
+- **`--no-local-trust`** (`HERMES_NO_LOCAL_TRUST=1`): treat no request as this
+  machine, for hosts reached through SSH port forwarding, TCP-mode tunnels or
+  WARP, which add no header. Requires a key.
+- **Key scopes survive a downgrade.** Scopes are mirrored in a top-level
+  `scopes` map that v0.9.0 preserves when it rewrites the key file, so an
+  inference-only key no longer comes back as a legacy (administrative) key
+  after a downgrade and re-upgrade. Older versions still do not *enforce*
+  scopes; see `docs/KEY_SCOPES.md` for the downgrade and rotation procedure.
+- **Deleting a model that was just loaded.** The loaded model is now read
+  under the model-operation lock, closing a window in which a load finishing
+  at the same moment could have its file deleted under the engine.
+- The CLI talks to the local gateway without any configured HTTP proxy.
+
+See `docs/REMOTE_ACCESS.md`.
+
+
 ### Added
 
 - **A model storage location.** Models → *Add a model* now ends with a

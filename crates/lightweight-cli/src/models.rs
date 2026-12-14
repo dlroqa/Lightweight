@@ -1010,9 +1010,10 @@ fn gateway_failure(
         // the gateway's own configuration, made the request look relayed.
         message.push_str(
             "\nThis command did run on this machine, yet the gateway did not treat its \
-             request as local. Check that the gateway was not started to refuse \
-             same-machine privileges, and that nothing on this machine relays loopback \
-             traffic to it. Nothing was removed.",
+             request as local. A gateway started with --no-local-trust (or \
+             HERMES_NO_LOCAL_TRUST) treats every request that way: stop it and run this \
+             command again, which then edits the catalog directly. Otherwise check that \
+             nothing on this machine relays loopback traffic to it. Nothing was removed.",
         );
     }
     Failure::new(code, message)

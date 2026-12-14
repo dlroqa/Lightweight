@@ -99,8 +99,8 @@ addresses and moving model storage, so there is one answer to the question:
 | forged `CF-Connecting-IP`, `X-Forwarded-For` or local-control headers from another computer | no — not read from a non-loopback peer |
 | a browser on the Gateway's machine using its **LAN address** (e.g. `http://192.0.2.5:…`) | no — the connection is not loopback; use `127.0.0.1` |
 | a loopback request that carries a header a proxy adds (`CF-Connecting-IP`, `X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `Via`, …), with or without `--behind-proxy` | no — it was relayed, so it is not proof of someone at this machine |
-| a loopback request addressed to a name other than `localhost` / an IP address (what a DNS-rebinding web page produces) | no — see [docs/KEY_SCOPES.md](KEY_SCOPES.md#behind-a-proxy) |
-| an SSH port-forward, a VPN or WARP connector, `socat`, or a TCP-mode tunnel that connects to the Gateway's **loopback** port and adds no headers | yes — such a connection is indistinguishable from a program on this machine. Only point one at the loopback port if everyone who can use it may act as a user of this machine; otherwise point it at a non-loopback address of the machine, where it counts as remote |
+| a loopback request addressed to a dotted name other than `localhost` / `*.localhost` (what a DNS-rebinding web page produces; IP literals and single-label names such as `mybox` are fine) | no — see [REMOTE_ACCESS.md](REMOTE_ACCESS.md) |
+| an SSH port-forward, a VPN or WARP connector, `socat`, or a TCP-mode tunnel that connects to the Gateway's **loopback** port and adds no headers | yes — such a connection is indistinguishable from a program on this machine. Only point one at the loopback port if everyone who can use it may act as a user of this machine; otherwise start the Gateway with `--no-local-trust` (nothing is then this machine), or point the forwarder at a non-loopback address of the machine, where it counts as remote. See [REMOTE_ACCESS.md](REMOTE_ACCESS.md) |
 
 So an administrative key used from another computer, through this machine's LAN
 address, or through any tunnel or reverse proxy, can still *remove an imported
