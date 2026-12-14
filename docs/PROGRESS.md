@@ -3763,4 +3763,41 @@ model** (a confirmation that says what happens to the file).
   before the window saw them run.
 - **CI.** All 16 checks green on `c2bf66d`: check 49118356238, render
   49118356221 (desktop model actions: 160+ checks, 0 failed), smoke 49118356229,
-  engine 49118356228. Not merged; needs approval.
+  engine 49118356228. Merged as `6d7459b` (head `e290c93`); no release.
+
+## Model deletion and key scopes (2026-12-14, PR #87, branch `feat/model-delete-and-key-scopes`)
+
+Merged with a merge commit as **`024012d`** (head `6b0e061`,
+`--match-head-commit`). No release cut.
+
+- **Model deletion.** Delete model removes the entry and its file, for
+  downloaded and imported models alike. Deleting an imported original needs its
+  own confirmation and a request from this machine (`imported_file_local_only`).
+  *Remove from list* stays catalog-only. Shared core:
+  `crates/lightweight-catalog/src/removal.rs`. File deletion is pinned to the
+  parent and file (`pinned.rs`, `lightweight-sys/src/file.rs`). See
+  `docs/MODEL_REMOVAL.md`.
+- **Key scopes.** `inference` (default for new keys) and `admin`. Legacy keys
+  are admin. The static key is admin. `authorize` is admin by default; only
+  `/v1` chat, models and capabilities opt down. See `docs/KEY_SCOPES.md`.
+- **Who is this machine.** A loopback peer with no relay header, a
+  loopback-safe `Host`, and local trust on. Adds DNS-rebinding refusal
+  (`host_not_allowed`), keyless refusal of relayed requests
+  (`proxy_requires_key`) and `--no-local-trust`. See `docs/REMOTE_ACCESS.md`.
+- **Known boundary.** A Router on the same machine over `127.0.0.1` is a local
+  process, so placement works whatever the node key's scope. Two tested
+  alternatives: point the Router at the node's network address (recommended),
+  or run the node with `--no-local-trust`. The desktop inherits
+  `HERMES_NO_LOCAL_TRUST`.
+- **E2E.** `key-scopes-e2e.yml` covers:
+  - fresh install on linux and macOS;
+  - upgrade from v0.9.0, including a downgrade round trip;
+  - a real Cloudflare quick tunnel;
+  - same-machine router and host forms: a real `hermes router` and the real
+    pinned model, plus every Host/Origin form (77 checks).
+- **CI.**
+  - PR head `6b0e061`: all 20 checks green.
+  - Master `024012d`: check 49275123763 (4 OS, flatpak, artifacts,
+    advisories) and render 49275123902 green.
+  - Key scopes e2e 49275123790 green on attempt 2. Attempt 1's tunnel job got
+    Cloudflare quick-tunnel `429` rate limiting before any gateway check ran.
