@@ -96,7 +96,7 @@ addresses and moving model storage, so there is one answer to the question:
 | another computer, directly | no |
 | relayed by a tunnel to a Gateway started with `--behind-proxy` (the request carries `CF-Connecting-IP`) | no |
 | forged `CF-Connecting-IP`, `X-Forwarded-For` or local-control headers from another computer | no — not read from a non-loopback peer |
-| a browser on the Gateway's machine using its **LAN address** (e.g. `http://192.168.1.5:…`) | no — the connection is not loopback; use `127.0.0.1` |
+| a browser on the Gateway's machine using its **LAN address** (e.g. `http://192.0.2.5:…`) | no — the connection is not loopback; use `127.0.0.1` |
 | an SSH port-forward to the Gateway's loopback port | yes — whoever can do that already has a login on the machine |
 | a tunnel on this machine **without** `--behind-proxy` | yes for everything relayed — the same unsupported configuration that makes every relayed request local for keys and bind settings (the Gateway logs a warning) |
 
