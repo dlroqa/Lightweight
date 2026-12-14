@@ -372,7 +372,7 @@ mod tests {
             bytes,
             sha256: format!("{id:0>64}"),
             integrity: if downloaded {
-                Integrity::Verified
+                Integrity::Published
             } else {
                 Integrity::Imported
             },
@@ -581,7 +581,7 @@ mod tests {
         let temp = TempDir::new("unplugged");
         let drive = temp.0.join("drive");
         std::fs::create_dir(&drive).expect("drive");
-        let (mut store, _file) = catalog_with(&drive, "m", true);
+        let (store, _file) = catalog_with(&drive, "m", true);
         // The catalog itself lives on the drive in this helper; move it off so
         // only the model's directory disappears.
         let mut moved = CatalogStore::open(temp.0.join("catalog.json")).expect("open");
