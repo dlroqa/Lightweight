@@ -272,9 +272,13 @@ hermes models import ~/models/mine.gguf   # referenced where it is, not copied
 hermes models import ~/models/mine.gguf --alias Coder   # ...and give it a short name
 hermes models alias <id> Coder        # set or rename an alias
 hermes models alias Coder --clear     # serve it under its id again
-hermes models remove <id> [--delete]
+hermes models remove <id>             # remove from the list only; the file is kept
+hermes models remove <id> --delete    # delete the file too (asks you to type the id)
+hermes models remove <id> --delete --yes   # scripts: a downloaded file only
 hermes config storage set /mnt/model-storage   # where future downloads go
 ```
+
+What each removal does, and every refusal, is in `docs/MODEL_REMOVAL.md`.
 
 **Where downloads go.** By default, into the data directory. An operator can
 choose a dedicated directory, such as a second disk or a mounted volume, under
@@ -507,6 +511,13 @@ like.
 
 ## Remote access
 
+**Two kinds of key.** An *inference-only* key (the default) can list models and
+use chat and completions; give it to apps and agents. An *administrative* key
+can also download, import, load, unload and delete models; give it to the
+operator or a Router that places models. Keys made by v0.9.0 or earlier are listed as
+*admin (legacy)* and keep the access they had until you choose. See
+`docs/KEY_SCOPES.md` for first-time setup and the full route table.
+
 The gateway serves whichever addresses it is told to. It draws exactly one
 distinction — **loopback or not** — and knows nothing about interfaces,
 networks, or which product assigned an address, so a plain LAN, Tailscale,
@@ -514,7 +525,8 @@ Headscale, Netmaker, ZeroTier, Nebula and a hand-rolled WireGuard are all the
 same case:
 
 ```sh
-hermes key create --name my-agent          # printed once; stored hashed
+hermes key create --name my-agent          # printed once; stored hashed; inference-only
+hermes key create --name ops --scope admin # can also download, load and delete models
 hermes serve model.gguf --host <address-or-name>
 
 # A machine holding several addresses can serve on each of them, with one

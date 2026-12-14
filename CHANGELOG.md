@@ -30,20 +30,60 @@ All notable changes to this project are documented in this file.
   page says it is on the gateway's machine. The file is still registered and
   hashed where it lies, never copied.
 
-- **Model actions menu and Delete model.** The ⋮ button at the end of each
-  installed model's row in the Models table opens a menu with **Model
-  settings** (the model's detail card: alias, load options, Load/Unload) and
-  **Delete model**. Deleting asks first, naming the model and saying what
-  happens to its file. A downloaded model is removed and its file deleted. An
-  imported model is only removed from the list, and its original file is kept:
-  Lightweight never deletes a file it did not download. A loaded model must be
-  unloaded first, and removal waits for a running download, import or load.
-  Nothing is unloaded or cancelled for you. The menu and dialog work from the
-  keyboard and stay inside the window at its smallest size, in light and dark.
-  `DELETE /api/v1/models/{id}` now also reports `file` (`deleted`, `kept` or
-  `already_missing`) and `path`.
+- **Model actions menu, Delete model and Remove from list.** The ⋮ button at
+  the end of each installed model's row opens **Model settings**, **Remove from
+  list…** and **Delete model…**. *Delete model* removes the model **and its file
+  from disk**, for downloaded and imported models alike, after a confirmation
+  that names the model, shows the file's path and says the file will be
+  permanently deleted. For an imported model the dialog says plainly that the
+  file is the user's own original, which Lightweight never copied. *Remove from
+  list* is a separate operation that keeps the file and says so. A loaded model
+  must be unloaded first, and removal waits for a running download, import or
+  load: nothing is unloaded or cancelled for you. A symbolic link, a directory,
+  a file whose size changed, a file another model also uses, a path that is not
+  the one confirmed, and a folder that is not there (an unplugged drive) are all
+  refused before anything changes. The file is deleted before the entry is
+  removed, so a file is never left behind without its entry; if the catalog
+  then cannot be saved, the outcome says so and deleting again finishes the
+  job. `DELETE /api/v1/models/{id}` takes `delete_file`, `confirm_imported_file`
+  and `expected_path` (a precondition, never used to find a file) and reports
+  `file`, `path`, `imported` and `operation`. See `docs/MODEL_REMOVAL.md`.
+
+- **Inference-only and administrative API keys.** Every named key now has a
+  scope. An *inference-only* key can list models and use chat and completions
+  (`/v1/*` and `/api/v1/chat/completions`) and nothing else; an
+  *administrative* key can also download, import, load, unload, rename and
+  delete models and reach the rest of the control API. Every `/api/v1` route
+  except chat requires an administrative key, enforced in the gateway itself;
+  a refused key gets 403 `insufficient_scope`. Creating, revoking and changing
+  keys, the bind configuration and the storage location remain possible only
+  from the gateway's own machine, whatever the key. The Access screen explains
+  the two kinds side by side on a fresh install, asks which one each new key
+  is, and badges every key. `hermes key create --scope inference|admin`,
+  `hermes key scope <id> <scope>` and `PUT /api/v1/gateway/keys/{id}/scope` are
+  new. See `docs/KEY_SCOPES.md`.
 
 ### Changed
+
+- **Existing API keys after upgrading.** Keys created before scopes existed
+  are listed as *admin (legacy)* and keep exactly the access they had: nothing
+  is removed and nothing is added. The key file is not rewritten until the
+  operator chooses a scope for them. New keys are **inference-only unless
+  `--scope admin` (or Administrative in the panel) is chosen**, so a script that
+  creates a key for a Router doing placement, or for a Prometheus scraper of
+  `/metrics`, must now ask for an admin key. The static `--api-key` keeps full
+  access. Downgrading to v0.9.0 or earlier ignores scopes, so every key there
+  regains full model management. See `docs/KEY_SCOPES.md`.
+
+- **`hermes models remove` deletes safely.** `--delete` (also `--delete-file`)
+  now deletes the file before removing the entry, exits non-zero when it cannot,
+  and needs confirmation: typed at a terminal, or `--yes` in a script, which
+  authorizes deleting a downloaded file only. An imported original additionally
+  needs `--delete-imported-original`. With no flag (or `--keep-file`) the
+  command still removes only the entry and says the file was kept. When a
+  gateway serving the profile is running, the removal goes through it, so its
+  loaded-model and busy checks apply; the CLI no longer rewrites the catalog
+  behind it.
 
 - **Add a model is reorganised.** The card now opens with the shared
   *Alias (optional)* field, then *Direct .gguf link* and *Import a file already
