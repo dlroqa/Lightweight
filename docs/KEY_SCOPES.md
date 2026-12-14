@@ -133,7 +133,8 @@ Keys created by 0.9.0 and earlier have no scope in `api-keys.json`. After the
 upgrade they are **legacy**:
 
 - they keep full (administrative) access — nothing that worked stops working,
-  and nothing gains access it did not have;
+  and nothing gains access it did not have (keys, the bind addresses and model
+  storage stay machine-only, as they were);
 - they are flagged: `hermes key list` shows `admin (legacy)` with a hint, the
   panel shows "Full access — created before permissions; choose a scope", and
   the API reports `"scope": "admin", "legacy": true`;
@@ -146,14 +147,63 @@ used only for chat run `hermes key scope <id> inference`.
 
 New keys default to inference.
 
+### How scopes are stored
+
+Each key's record carries its `scope`. Every chosen scope is also mirrored in a
+top-level `scopes` object, by key id:
+
+```json
+{
+  "version": 1,
+  "keys": [ { "id": "3f2a…", "name": "chat-app", "scope": "inference", … } ],
+  "scopes": { "3f2a…": "inference" }
+}
+```
+
+The mirror exists only to survive a downgrade (below). This build rebuilds it
+on every write and reads it only for a record that has lost its own `scope`;
+a record's own `scope` always wins. A legacy key is never mirrored, so it stays
+legacy. A mirrored value this build does not recognise is read as `inference`,
+the least privilege, never as `admin`.
+
 ### Downgrading to 0.9.0 or earlier
 
-Older builds ignore the `scope` field, so **every key regains full model
-management** there, including inference-only keys. If an older build rewrites
-the key file (creating, revoking or re-limiting a key), it drops the `scope`
-fields; after upgrading again those keys read as legacy administrative keys.
-Before downgrading, revoke inference-only keys that must not manage models, and
-after re-upgrading, review `hermes key list` and re-assign scopes.
+What happens:
+
+- **Older builds do not enforce scopes.** While downgraded, *every* key —
+  inference-only ones included — can manage models again: download, load,
+  rename and delete them, including deleting downloaded files from disk. Only
+  what was machine-only in that release stays machine-only.
+- **Older builds drop each record's `scope` when they rewrite the file** —
+  creating, revoking or re-limiting any key. They keep the top-level `scopes`
+  mirror untouched, and when you upgrade again this build restores each key's
+  scope from it. An inference-only key therefore comes back inference-only,
+  not as a legacy administrative key. (Checked against the published v0.9.0
+  binary by the `upgrade from v0.9.0` CI job.)
+- **Keys created while downgraded come back legacy** (`admin (legacy)`):
+  older builds mint full-access keys, and that is what they are read as until
+  you choose a scope.
+- A key revoked while downgraded stays revoked; its stale mirror entry is
+  ignored and removed by the next write.
+
+Safe downgrade procedure:
+
+1. Before downgrading, run `hermes key list`. For every inference-only key held
+   by a client you do not trust to manage models (another person's app, a
+   shared agent, anything reachable from outside this machine), either revoke
+   it, or stop that client for as long as you run the older build, or accept
+   that it has full model management until you upgrade again. There is no way
+   to narrow a key in an older build.
+2. Downgrade, and do not hand out new keys while downgraded if you can avoid
+   it: any key created then is full access, then and after the upgrade.
+3. After upgrading again, run `hermes key list`. Narrow every key shown as
+   `admin (legacy)` that should not manage models
+   (`hermes key scope <id> inference`), and confirm the inference-only keys
+   still read `inference`.
+4. Rotate any key that was exposed while downgraded — used from another
+   machine, through a tunnel, or by a client you do not fully trust — because
+   for that period it had full model management: create a replacement with the
+   right `--scope`, move the client to it, then `hermes key revoke <old id>`.
 
 ## Wire shapes
 
