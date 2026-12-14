@@ -10,7 +10,9 @@ use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 use lightweight_catalog::install::{AddModel, InstallProgress, Installer};
-use lightweight_catalog::removal::{self, FileAction, FileState, RemovalRequest, RemovedFile};
+use lightweight_catalog::removal::{
+    self, FileAction, FileState, Origin, RemovalRequest, RemovedFile,
+};
 use lightweight_catalog::{CatalogError, CatalogStore, InstalledModel, manifest};
 use lightweight_core::Actionable;
 use lightweight_core::units::Bytes;
@@ -663,8 +665,11 @@ async fn remove_inner(
     match &owner {
         Owner::Gateway(base) => remove_through_gateway(base, &preview, file).await,
         Owner::Direct => {
+            // The catalog file is on this machine, read by a process on this
+            // machine: the one place no network is involved at all.
             let request = RemovalRequest {
                 file,
+                origin: Origin::SameMachine,
                 expected_path: Some(&preview.model.path),
             };
             let done = removal::remove(store, &preview.model.id, request, None)
@@ -898,6 +903,11 @@ fn deletion_warning(preview: &Preview, named: &str) -> String {
              copy of it, so deleting it here destroys the only copy Lightweight knows of.",
             model.id,
             model.path.display()
+        );
+        let _ = writeln!(
+            text,
+            "Deleting an imported original is only possible on the machine that holds it, as \
+             here; Lightweight refuses it for requests from any other machine."
         );
     }
     let _ = writeln!(

@@ -19,9 +19,14 @@ What an operator does on a new machine, in order, against the real binary:
 7. Missing, invalid and revoked keys get 401; the administrator cannot mint
    keys from the network (that stays machine-only).
 8. As the administrator: deleting the loaded model is refused, unloading then
-   deleting removes the file and the entry and nothing beside it; an imported
-   file needs its own confirmation and is then deleted; a catalog-only removal
-   keeps the file.
+   deleting removes the file and the entry and nothing beside it. An imported
+   original is never deleted from the network, with or without its own
+   confirmation (403 `imported_file_local_only`); from this machine it needs
+   that confirmation and is then deleted. A catalog-only removal keeps the
+   file, from anywhere.
+
+Along the way `/props` is checked: every caller gets the context, only
+administrative access gets the model's path on disk.
 
 Usage: fresh_install.py <hermes binary> <work dir>
 """
@@ -122,6 +127,20 @@ def main() -> None:
         except Exception as err:  # the check is the point; the type is not
             check(False, f"inference key: OpenAI SDK request failed: {err!r}")
 
+        # `/props`: what a llama.cpp-style client reads to size its prompts. The
+        # context answers for everyone; the path on disk only for administration.
+        for who, key in (("inference key", I), ("no key", None)):
+            props = call("GET", remote("/props"), key=key)
+            body = props.json()
+            n_ctx = (body.get("default_generation_settings") or {}).get("n_ctx")
+            check(props.status == 200 and isinstance(n_ctx, int) and n_ctx > 0,
+                  f"{who}: /props still gives the context ({props.status} n_ctx={n_ctx})")
+            check("model_path" not in body and "hermes" not in body,
+                  f"{who}: /props does not reveal the model's path ({sorted(body)})")
+        admin_props = call("GET", remote("/props"), key=A).json()
+        check(admin_props.get("model_path") == str(model_path),
+              f"admin key: /props names the model's path ({admin_props.get('model_path')})")
+
         # 6. Everything administrative is refused to the inference key.
         fixture = imports / "mine.gguf"
         write_fixture(fixture, 2)
@@ -184,12 +203,28 @@ def main() -> None:
         status = wait_for_job(remote, started.json().get("job", -1), A)
         imported_id = status.get("model")
         check(status.get("state") == "succeeded" and bool(imported_id), f"admin: import ({status})")
-        unconfirmed = call("DELETE", remote(f"/api/v1/models/{imported_id}?delete_file=true"), key=A)
+        # From the network, an imported original is never deleted: not without
+        # its confirmation, not with it, not with the forwarding headers a
+        # client might hope would make it look local.
+        for flags in ("delete_file=true", "delete_file=true&confirm_imported_file=true"):
+            far = call("DELETE", remote(f"/api/v1/models/{imported_id}?{flags}&expected_path={fixture}"), key=A,
+                       headers={"CF-Connecting-IP": "127.0.0.1", "X-Forwarded-For": "127.0.0.1"})
+            message = (far.json().get("error") or {}).get("message", "")
+            check(far.status == 403 and far.code == "imported_file_local_only" and fixture.is_file(),
+                  f"admin from the network ({flags}): the imported original is not deleted ({far.status} {far.code})")
+            check("machine running the gateway" in message and "remove it from the list" in message,
+                  f"the refusal says where it can be done and what can be done instead ({message!r})")
+        listed = [m.get("id") for m in call("GET", remote("/api/v1/models"), key=A).json().get("data", [])]
+        check(imported_id in listed, "after the refusals the imported model is still listed")
+
+        # From this machine: still its own confirmation first, then deleted.
+        unconfirmed = call("DELETE", local(f"/api/v1/models/{imported_id}?delete_file=true"))
         check(unconfirmed.code == "imported_file_confirmation_required" and fixture.is_file(),
-              "admin: an imported original is not deleted without its own confirmation")
-        confirmed = call("DELETE", remote(f"/api/v1/models/{imported_id}?delete_file=true&confirm_imported_file=true"), key=A)
+              "this machine: an imported original is not deleted without its own confirmation")
+        confirmed = call("DELETE", local(f"/api/v1/models/{imported_id}?delete_file=true&confirm_imported_file=true"
+                                         f"&expected_path={fixture}"))
         check(confirmed.status == 200 and confirmed.json().get("file") == "deleted" and not fixture.exists(),
-              "admin: with confirmation the imported original is deleted")
+              "this machine: with confirmation the imported original is deleted")
         check(neighbour.is_file() and imports.is_dir(), "the import folder and the user's other file are untouched")
 
         kept = imports / "kept.gguf"

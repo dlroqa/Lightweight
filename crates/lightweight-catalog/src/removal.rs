@@ -17,6 +17,16 @@
 //!   named confirmation is what keeps an older client — whose "delete the file"
 //!   only ever meant a downloaded file — from destroying an imported original.
 //!
+//! Deleting an imported original is also only ever done for a request made on
+//! the machine that holds it ([`Origin::SameMachine`]). A key, however
+//! administrative, proves who is asking, not where they are; the file is the
+//! user's own and may be the only copy, so the person deleting it has to be at
+//! the machine it lives on. From anywhere else the request is refused
+//! ([`CatalogError::ImportedFileNeedsLocalRequest`]) and nothing changes;
+//! removing the model from the list, which keeps the file, is still allowed. A
+//! file Lightweight downloaded can be deleted from anywhere the caller is
+//! authorized: it can be downloaded again.
+//!
 //! The path deleted is always the one the catalog record names. Nothing a
 //! caller sends is ever used to find a file: [`RemovalRequest::expected_path`]
 //! is only a precondition, compared with the record's path, so a confirmation
@@ -29,6 +39,8 @@
 //!
 //! - the model is the one loaded ([`CatalogError::InUse`]): unloading is the
 //!   user's own step, never a side effect of deleting;
+//! - the model was imported and the request did not come from this machine
+//!   ([`CatalogError::ImportedFileNeedsLocalRequest`]);
 //! - the record's path is not what the caller confirmed
 //!   ([`CatalogError::ModelPathChanged`]);
 //! - the path is not a regular file — a symbolic link, a directory, a device
@@ -39,7 +51,12 @@
 //!   whatever is there now is not the file the user saw in the catalog;
 //! - another record names the same file ([`CatalogError::ModelFileShared`]);
 //! - the file's directory is gone ([`CatalogError::ModelFileUnreachable`]): the
-//!   drive is most likely not connected, and "already deleted" would be a guess.
+//!   drive is most likely not connected, and "already deleted" would be a guess;
+//! - the file, or a directory on its path, is not the one that was checked by
+//!   the time it is deleted ([`CatalogError::ModelFileReplaced`]). The file is
+//!   deleted through the identities taken when it was checked, never by
+//!   looking its path up again; see the `pinned` module for how, per
+//!   platform, and for the one narrow race POSIX leaves open.
 //!
 //! A file that is simply missing from a directory that is still there is not a
 //! refusal: the record goes, and the answer is [`RemovedFile::AlreadyMissing`].
@@ -68,6 +85,7 @@
 use std::path::Path;
 
 use crate::error::CatalogError;
+use crate::pinned::{self, Identity};
 use crate::record::InstalledModel;
 use crate::store::CatalogStore;
 
@@ -85,10 +103,27 @@ pub enum FileAction {
     },
 }
 
+/// Where a removal was asked from.
+///
+/// No default, on purpose: every caller says which it is, so a new caller
+/// cannot inherit "same machine" by forgetting to think about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// The machine holding the catalog: the CLI working on the catalog file,
+    /// or a gateway request it has verified came from this machine (the same
+    /// check that guards keys, the bind addresses and the storage location).
+    SameMachine,
+    /// Anywhere else, including a request relayed by a trusted proxy.
+    Remote,
+}
+
 /// One removal, as asked for.
 #[derive(Clone, Copy, Debug)]
 pub struct RemovalRequest<'a> {
     pub file: FileAction,
+    /// Where the request came from. Deleting an imported original needs
+    /// [`Origin::SameMachine`].
+    pub origin: Origin,
     /// The path the caller showed the user and had confirmed. When set, the
     /// removal is refused unless the record still names exactly this path.
     /// Never used to locate a file.
@@ -137,6 +172,16 @@ pub const fn is_imported(model: &InstalledModel) -> bool {
 /// The same checks [`remove`] makes, so a caller can describe what a deletion
 /// would do — or why it would be refused — before asking anyone to confirm it.
 pub fn inspect(store: &CatalogStore, model: &InstalledModel) -> Result<FileState, CatalogError> {
+    inspect_pinned(store, model).map(|(state, _)| state)
+}
+
+/// [`inspect`], also returning the identity of the file that was checked when
+/// it is [`FileState::Present`], so the deletion can be made on exactly that
+/// file and nothing else.
+fn inspect_pinned(
+    store: &CatalogStore,
+    model: &InstalledModel,
+) -> Result<(FileState, Option<Identity>), CatalogError> {
     let path = &model.path;
     if !path.is_absolute() {
         return Err(not_regular(model, "a relative path"));
@@ -145,11 +190,14 @@ pub fn inspect(store: &CatalogStore, model: &InstalledModel) -> Result<FileState
         Ok(metadata) => metadata,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let directory_there = path.parent().is_some_and(Path::is_dir);
-            return Ok(if directory_there {
-                FileState::Missing
-            } else {
-                FileState::Unreachable
-            });
+            return Ok((
+                if directory_there {
+                    FileState::Missing
+                } else {
+                    FileState::Unreachable
+                },
+                None,
+            ));
         }
         // Cannot even look (a directory without search permission): a delete
         // would fail the same way, and saying so now changes nothing.
@@ -171,6 +219,14 @@ pub fn inspect(store: &CatalogStore, model: &InstalledModel) -> Result<FileState
     }
     if !kind.is_file() {
         return Err(not_regular(model, "not a regular file"));
+    }
+    // Which file is about to be checked. Taken before the checks and again
+    // after them, so every check below is known to be about this one file;
+    // the deletion is then made on it alone (see `pinned`).
+    let before = identify(model)?;
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| replaced(model))?;
+    if !metadata.file_type().is_file() {
+        return Err(replaced(model));
     }
     // A file the user marked read-only is one they protected, and the delete
     // itself would not stop: on Unix the file's own mode never prevents an
@@ -202,7 +258,32 @@ pub fn inspect(store: &CatalogStore, model: &InstalledModel) -> Result<FileState
             other: other.id.clone(),
         });
     }
-    Ok(FileState::Present)
+    if identify(model)? != before {
+        return Err(replaced(model));
+    }
+    Ok((FileState::Present, Some(before)))
+}
+
+/// The identity of the regular file at the model's path.
+fn identify(model: &InstalledModel) -> Result<Identity, CatalogError> {
+    match pinned::identify(&model.path) {
+        Ok(Some(identity)) => Ok(identity),
+        // It was a regular file a moment ago; something changed it.
+        Ok(None) => Err(replaced(model)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(replaced(model)),
+        Err(err) => Err(CatalogError::ModelFileNotDeleted {
+            id: model.id.clone(),
+            path: model.path.clone(),
+            reason: err.to_string(),
+        }),
+    }
+}
+
+fn replaced(model: &InstalledModel) -> CatalogError {
+    CatalogError::ModelFileReplaced {
+        id: model.id.clone(),
+        path: model.path.clone(),
+    }
 }
 
 /// Another record that names the same file, by path or once both are resolved.
@@ -244,6 +325,19 @@ pub fn remove(
     request: RemovalRequest<'_>,
     loaded: Option<&str>,
 ) -> Result<Removal, CatalogError> {
+    remove_with(store, id_or_alias, request, loaded, || {})
+}
+
+/// [`remove`], with `between` run after the file is checked and before it is
+/// deleted: the window a concurrent change to the filesystem would use. Only
+/// the tests put anything there.
+fn remove_with(
+    store: &mut CatalogStore,
+    id_or_alias: &str,
+    request: RemovalRequest<'_>,
+    loaded: Option<&str>,
+    between: impl FnOnce(),
+) -> Result<Removal, CatalogError> {
     let Some(model) = store.resolve(id_or_alias).cloned() else {
         return Err(CatalogError::UnknownModel {
             id: id_or_alias.to_owned(),
@@ -265,22 +359,34 @@ pub fn remove(
     let file = match request.file {
         FileAction::Keep => RemovedFile::Kept,
         FileAction::Delete { imported_confirmed } => {
-            if is_imported(&model) && !imported_confirmed {
-                return Err(CatalogError::ImportedFileNeedsConfirmation {
-                    id: model.id,
-                    path: model.path,
-                });
+            if is_imported(&model) {
+                // Where first: confirming harder cannot make a remote request
+                // acceptable, so a remote caller is told the one thing that
+                // would, rather than asked for a confirmation it cannot use.
+                if request.origin != Origin::SameMachine {
+                    return Err(CatalogError::ImportedFileNeedsLocalRequest {
+                        id: model.id,
+                        path: model.path,
+                    });
+                }
+                if !imported_confirmed {
+                    return Err(CatalogError::ImportedFileNeedsConfirmation {
+                        id: model.id,
+                        path: model.path,
+                    });
+                }
             }
-            match inspect(store, &model)? {
-                FileState::Unreachable => {
+            match inspect_pinned(store, &model)? {
+                (FileState::Unreachable, _) => {
                     return Err(CatalogError::ModelFileUnreachable {
                         id: model.id,
                         path: model.path,
                     });
                 }
-                FileState::Missing => RemovedFile::AlreadyMissing,
-                FileState::Present => {
-                    delete_file(&model)?;
+                (FileState::Missing, _) => RemovedFile::AlreadyMissing,
+                (FileState::Present, identity) => {
+                    between();
+                    delete_file(&model, identity)?;
                     RemovedFile::Deleted
                 }
             }
@@ -308,16 +414,23 @@ pub fn remove(
     })
 }
 
-/// Delete exactly the one file the record names.
+/// Delete exactly the one file that was checked.
 ///
-/// `remove_file`, never anything that recurses. Should the path have become a
-/// link between [`inspect`] and here, `remove_file` removes the link itself and
-/// never what it points at.
-fn delete_file(model: &InstalledModel) -> Result<(), CatalogError> {
-    std::fs::remove_file(&model.path).map_err(|err| CatalogError::ModelFileNotDeleted {
-        id: model.id.clone(),
-        path: model.path.clone(),
-        reason: err.to_string(),
+/// Never anything that recurses, and never by looking the path up afresh: the
+/// deletion goes through the identities [`inspect_pinned`] took, so a file or
+/// a directory on its path swapped in the meantime is refused
+/// ([`CatalogError::ModelFileReplaced`]) instead of deleted.
+fn delete_file(model: &InstalledModel, identity: Option<Identity>) -> Result<(), CatalogError> {
+    let Some(identity) = identity else {
+        return Err(replaced(model));
+    };
+    pinned::delete(&model.path, identity).map_err(|refusal| match refusal {
+        pinned::Refusal::Replaced => replaced(model),
+        pinned::Refusal::Failed(reason) => CatalogError::ModelFileNotDeleted {
+            id: model.id.clone(),
+            path: model.path.clone(),
+            reason,
+        },
     })
 }
 
@@ -428,16 +541,19 @@ mod tests {
         file: FileAction::Delete {
             imported_confirmed: false,
         },
+        origin: Origin::SameMachine,
         expected_path: None,
     };
     const DELETE_CONFIRMED: RemovalRequest<'static> = RemovalRequest {
         file: FileAction::Delete {
             imported_confirmed: true,
         },
+        origin: Origin::SameMachine,
         expected_path: None,
     };
     const KEEP: RemovalRequest<'static> = RemovalRequest {
         file: FileAction::Keep,
+        origin: Origin::SameMachine,
         expected_path: None,
     };
 
@@ -742,6 +858,227 @@ mod tests {
         assert_eq!(err.code(), "io_error");
         assert!(file.is_file());
         assert!(store.get("m").is_some());
+    }
+
+    // --- The race between checking a file and deleting it ---------------------
+    //
+    // Each test changes the filesystem in exactly the window `remove_with`
+    // exposes: after every check has passed, before the deletion. A deletion
+    // that looked the path up again (`remove_file(path)`, what this replaced)
+    // would delete the substituted file in every one of them; the assertions
+    // that it survives are what that implementation fails.
+
+    /// A catalog in `root` naming `root/<dir>/m.gguf`, ten bytes, imported.
+    fn model_in(root: &Path, dir: &str) -> (CatalogStore, PathBuf) {
+        let models = root.join(dir);
+        std::fs::create_dir_all(&models).expect("models dir");
+        let file = models.join("m.gguf");
+        std::fs::write(&file, b"0123456789").expect("model file");
+        let mut store = CatalogStore::open(root.join("catalog.json")).expect("open");
+        store.insert(record("m", &file, 10, false)).expect("insert");
+        store.save().expect("save");
+        (store, file)
+    }
+
+    /// The same size as the model, so no size check can tell them apart.
+    const SOMEONE_ELSES: &[u8] = b"not-yours!";
+
+    #[test]
+    fn a_folder_swapped_after_the_check_is_refused_and_nothing_is_deleted() {
+        // No links needed, so this runs everywhere, Windows included: the
+        // model's folder is moved away and a new one, holding a different
+        // file under the same name and of the same size, put in its place.
+        let temp = TempDir::new("race-folder");
+        let (mut store, file) = model_in(&temp.0, "models");
+        let moved = temp.0.join("models-moved");
+        let err = remove_with(&mut store, "m", DELETE_CONFIRMED, None, || {
+            std::fs::rename(temp.0.join("models"), &moved).expect("move the folder");
+            std::fs::create_dir(temp.0.join("models")).expect("new folder");
+            std::fs::write(&file, SOMEONE_ELSES).expect("another file");
+        })
+        .expect_err("refused");
+        assert_eq!(err.code(), "model_file_replaced", "{err}");
+        assert_eq!(std::fs::read(&file).expect("still there"), SOMEONE_ELSES);
+        assert!(moved.join("m.gguf").is_file(), "the checked file was lost");
+        assert_eq!(on_disk(&store), vec!["m".to_owned()]);
+    }
+
+    #[test]
+    fn a_file_replaced_after_the_check_is_refused_and_the_replacement_survives() {
+        let temp = TempDir::new("race-file");
+        let (mut store, file) = model_in(&temp.0, "models");
+        let err = remove_with(&mut store, "m", DELETE_CONFIRMED, None, || {
+            let other = temp.0.join("other.gguf");
+            std::fs::write(&other, SOMEONE_ELSES).expect("another file");
+            std::fs::rename(&other, &file).expect("replace the model file");
+        })
+        .expect_err("refused");
+        assert_eq!(err.code(), "model_file_replaced", "{err}");
+        assert_eq!(std::fs::read(&file).expect("still there"), SOMEONE_ELSES);
+        assert_eq!(on_disk(&store), vec!["m".to_owned()]);
+    }
+
+    #[test]
+    fn a_file_that_vanishes_after_the_check_is_reported_and_the_record_kept() {
+        let temp = TempDir::new("race-gone");
+        let (mut store, file) = model_in(&temp.0, "models");
+        let err = remove_with(&mut store, "m", DELETE_CONFIRMED, None, || {
+            std::fs::remove_file(&file).expect("someone else deletes it");
+        })
+        .expect_err("refused");
+        assert_eq!(err.code(), "model_file_replaced", "{err}");
+        assert_eq!(on_disk(&store), vec!["m".to_owned()]);
+        // Nothing is there now, so removing it again just finishes the job.
+        let removal = remove(&mut store, "m", DELETE_CONFIRMED, None).expect("retry");
+        assert_eq!(removal.file, RemovedFile::AlreadyMissing);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_swapped_for_a_link_after_the_check_is_refused_and_its_target_survives() {
+        // The attack the check-then-delete gap invites: the model's folder
+        // becomes a link to a folder the attacker cannot write to but the
+        // gateway can, holding a file of the same name.
+        let temp = TempDir::new("race-folder-link");
+        let (mut store, file) = model_in(&temp.0, "models");
+        let victim = temp.0.join("victim");
+        std::fs::create_dir(&victim).expect("victim folder");
+        std::fs::write(victim.join("m.gguf"), SOMEONE_ELSES).expect("victim file");
+        let err = remove_with(&mut store, "m", DELETE_CONFIRMED, None, || {
+            std::fs::rename(temp.0.join("models"), temp.0.join("models-moved")).expect("move");
+            std::os::unix::fs::symlink(&victim, temp.0.join("models")).expect("link");
+        })
+        .expect_err("refused");
+        assert_eq!(err.code(), "model_file_replaced", "{err}");
+        assert_eq!(
+            std::fs::read(victim.join("m.gguf")).expect("victim survives"),
+            SOMEONE_ELSES
+        );
+        assert!(file.is_file(), "the path no longer reaches the victim");
+        assert_eq!(on_disk(&store), vec!["m".to_owned()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_higher_up_swapped_for_a_link_is_refused_and_its_target_survives() {
+        let temp = TempDir::new("race-ancestor-link");
+        let (mut store, _file) = model_in(&temp.0, "drive/models");
+        let elsewhere = temp.0.join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("models")).expect("elsewhere");
+        let victim = elsewhere.join("models").join("m.gguf");
+        std::fs::write(&victim, SOMEONE_ELSES).expect("victim file");
+        let err = remove_with(&mut store, "m", DELETE_CONFIRMED, None, || {
+            std::fs::rename(temp.0.join("drive"), temp.0.join("drive-moved")).expect("move");
+            std::os::unix::fs::symlink(&elsewhere, temp.0.join("drive")).expect("link");
+        })
+        .expect_err("refused");
+        assert_eq!(err.code(), "model_file_replaced", "{err}");
+        assert_eq!(
+            std::fs::read(&victim).expect("victim survives"),
+            SOMEONE_ELSES
+        );
+        assert!(temp.0.join("drive-moved/models/m.gguf").is_file());
+        assert_eq!(on_disk(&store), vec!["m".to_owned()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_swapped_for_a_link_after_the_check_is_refused_and_its_target_survives() {
+        let temp = TempDir::new("race-file-link");
+        let (mut store, file) = model_in(&temp.0, "models");
+        let victim = temp.0.join("victim.gguf");
+        std::fs::write(&victim, SOMEONE_ELSES).expect("victim file");
+        let err = remove_with(&mut store, "m", DELETE_CONFIRMED, None, || {
+            std::fs::remove_file(&file).expect("remove");
+            std::os::unix::fs::symlink(&victim, &file).expect("link");
+        })
+        .expect_err("refused");
+        assert_eq!(err.code(), "model_file_replaced", "{err}");
+        assert_eq!(
+            std::fs::read(&victim).expect("victim survives"),
+            SOMEONE_ELSES
+        );
+        assert!(file.is_symlink(), "the link was removed");
+        assert_eq!(on_disk(&store), vec!["m".to_owned()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_model_whose_folder_is_reached_through_a_link_is_still_deleted() {
+        // A storage location that is itself a link (a drive mounted elsewhere,
+        // macOS's /var) is legitimate. What is pinned is the folder the link
+        // reaches when the request is made, not the absence of links.
+        let temp = TempDir::new("linked-storage");
+        let real = temp.0.join("real");
+        std::fs::create_dir(&real).expect("real folder");
+        std::os::unix::fs::symlink(&real, temp.0.join("storage")).expect("link");
+        let file = temp.0.join("storage").join("m.gguf");
+        std::fs::write(&file, b"0123456789").expect("model file");
+        let neighbour = real.join("notes.txt");
+        std::fs::write(&neighbour, b"keep me").expect("neighbour");
+        let mut store = CatalogStore::open(temp.0.join("catalog.json")).expect("open");
+        store.insert(record("m", &file, 10, true)).expect("insert");
+        store.save().expect("save");
+
+        let removal = remove(&mut store, "m", DELETE, None).expect("remove");
+        assert_eq!(removal.file, RemovedFile::Deleted);
+        assert!(!real.join("m.gguf").exists(), "the file was not deleted");
+        assert!(neighbour.is_file(), "an unrelated file was touched");
+        assert!(temp.0.join("storage").is_symlink(), "the link was touched");
+        assert!(on_disk(&store).is_empty());
+    }
+
+    // --- Where the request came from ---------------------------------------
+
+    const REMOTE_CONFIRMED: RemovalRequest<'static> = RemovalRequest {
+        origin: Origin::Remote,
+        ..DELETE_CONFIRMED
+    };
+
+    #[test]
+    fn an_imported_original_is_never_deleted_for_a_remote_request() {
+        let temp = TempDir::new("remote-imported");
+        let (mut store, file) = catalog_with(&temp.0, "m", false);
+        for request in [
+            REMOTE_CONFIRMED,
+            RemovalRequest {
+                origin: Origin::Remote,
+                ..DELETE
+            },
+        ] {
+            let err = remove(&mut store, "m", request, None).expect_err("refused");
+            // Where comes first: no confirmation would make it acceptable.
+            assert_eq!(err.code(), "imported_file_local_only");
+            assert_eq!(err.http_status(), 403);
+            let message = err.to_string();
+            assert!(message.contains("machine running the gateway"), "{message}");
+            assert!(message.contains("remove it from the list"), "{message}");
+            assert!(file.is_file(), "the user's file was touched");
+            assert_eq!(on_disk(&store), vec!["m".to_owned()]);
+        }
+        // Removing it from the list, which keeps the file, is still allowed.
+        let removal = remove(
+            &mut store,
+            "m",
+            RemovalRequest {
+                origin: Origin::Remote,
+                ..KEEP
+            },
+            None,
+        )
+        .expect("list-only removal");
+        assert_eq!(removal.file, RemovedFile::Kept);
+        assert!(file.is_file());
+    }
+
+    #[test]
+    fn a_downloaded_file_is_deleted_for_an_authorized_remote_request() {
+        let temp = TempDir::new("remote-downloaded");
+        let (mut store, file) = catalog_with(&temp.0, "m", true);
+        let removal = remove(&mut store, "m", REMOTE_CONFIRMED, None).expect("remove");
+        assert_eq!(removal.file, RemovedFile::Deleted);
+        assert!(!file.exists());
+        assert!(on_disk(&store).is_empty());
     }
 
     #[test]

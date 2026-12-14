@@ -5,7 +5,16 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import type { CatalogRow, Job } from "../../api/types.ts";
-import { displayName, failureLead, isDownloaded, PARTIAL_REMOVAL, removalOutcome, removalPlan, runningOperation } from "./removal.ts";
+import {
+  displayName,
+  failureLead,
+  IMPORTED_LOCAL_ONLY,
+  isDownloaded,
+  PARTIAL_REMOVAL,
+  removalOutcome,
+  removalPlan,
+  runningOperation,
+} from "./removal.ts";
 
 const base: CatalogRow = {
   id: "ii-search-4b.q8_0",
@@ -87,6 +96,34 @@ describe("deleting an imported model", () => {
     assert.deepEqual(plan.request, { deleteFile: true, confirmImportedFile: true, expectedPath: imported.path });
     assert.equal(removalPlan(imported, [], "list-only").request.confirmImportedFile, false);
     assert.equal(removalPlan(base, []).request.confirmImportedFile, false);
+  });
+});
+
+describe("deleting an imported original from another computer", () => {
+  const here = { onGatewayMachine: true };
+  const elsewhere = { onGatewayMachine: false };
+  it("always says it can only be done on the computer running the Gateway", () => {
+    assert.match(removalPlan(imported, [], "delete", here).consequences.join(" "), /only be deleted on the computer running the Gateway/);
+    assert.doesNotMatch(removalPlan(base, [], "delete", here).consequences.join(" "), /computer running the Gateway/);
+  });
+  it("from a page on this computer, nothing is blocked", () => {
+    assert.equal(removalPlan(imported, [], "delete", here).blocked, null);
+    assert.equal(removalPlan(imported, []).blocked, null, "the default is the desktop app's case");
+  });
+  it("from a page elsewhere, the button stays disabled and points at Remove from list", () => {
+    const plan = removalPlan(imported, [], "delete", elsewhere);
+    assert.equal(plan.blocked, IMPORTED_LOCAL_ONLY);
+    assert.match(plan.blocked ?? "", /Remove from list…/);
+    // What would be asked is unchanged, so the Gateway, not the page, decides.
+    assert.deepEqual(plan.request, { deleteFile: true, confirmImportedFile: true, expectedPath: imported.path });
+  });
+  it("from a page elsewhere, a downloaded file, a list-only removal and a missing file are not blocked", () => {
+    assert.equal(removalPlan(base, [], "delete", elsewhere).blocked, null);
+    assert.equal(removalPlan(imported, [], "list-only", elsewhere).blocked, null);
+    assert.equal(removalPlan({ ...imported, state: "missing" }, [], "delete", elsewhere).blocked, null);
+  });
+  it("the Gateway's refusal, if the page guessed wrong, still reads as nothing removed", () => {
+    assert.equal(failureLead({ status: 403, code: "imported_file_local_only" }, imported), "Nothing was removed.");
   });
 });
 
@@ -174,7 +211,14 @@ describe("what is said afterwards", () => {
 
 describe("what is said about a failure", () => {
   it("says nothing was removed only when the gateway refused before changing anything", () => {
-    for (const code of ["imported_file_confirmation_required", "model_path_changed", "model_file_not_regular", "model_file_shared", "model_in_use"]) {
+    for (const code of [
+      "imported_file_confirmation_required",
+      "model_path_changed",
+      "model_file_not_regular",
+      "model_file_replaced",
+      "model_file_shared",
+      "model_in_use",
+    ]) {
       assert.equal(failureLead({ status: 400, code }, base), "Nothing was removed.", code);
     }
     assert.equal(failureLead({ status: 429, code: "model_operation_in_progress" }, base), "Nothing was removed.");

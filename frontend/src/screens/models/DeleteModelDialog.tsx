@@ -4,6 +4,7 @@ import { AlertTriangle } from "lucide-react";
 
 import type { ApiError } from "../../api/client";
 import type { CatalogRow, Job, RemovalOptions } from "../../api/types";
+import { isLoopbackHost } from "../downloads/storageModel";
 import { failureLead, PARTIAL_REMOVAL, removalPlan, type RemovalKind } from "./removal";
 
 const FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -23,6 +24,11 @@ const FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]), [tabin
  * When removal has to wait — the model is loaded, or a download, import or
  * load is running — it says what must happen first, and the confirm button
  * stays disabled; nothing is unloaded or cancelled from here.
+ *
+ * Deleting an imported original is only possible on the computer running the
+ * Gateway. The dialog always says so; opened from a page on another computer
+ * it says that first, keeps the button disabled and points at “Remove from
+ * list…”, which works from anywhere.
  *
  * A modal dialog in a portal over a dimmed page: focus starts on Cancel (the
  * safe choice), Tab stays inside, Escape cancels, and the parent returns focus
@@ -50,7 +56,9 @@ export function DeleteModelDialog({
   onConfirm: (request: RemovalOptions) => void;
   onOpenSettings: () => void;
 }) {
-  const plan = removalPlan(model, jobs, kind);
+  // The desktop app loads the panel from 127.0.0.1, so it is always "here".
+  // A browser on another computer is not, and is told before confirming.
+  const plan = removalPlan(model, jobs, kind, { onGatewayMachine: isLoopbackHost(window.location.hostname) });
   const titleId = useId();
   const bodyId = useId();
   const panel = useRef<HTMLDivElement>(null);

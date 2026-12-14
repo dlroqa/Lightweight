@@ -92,6 +92,15 @@ pub enum CatalogError {
     )]
     ImportedFileNeedsConfirmation { id: String, path: PathBuf },
 
+    /// Deleting an imported model's file was asked for from somewhere other
+    /// than the machine holding it. Nothing was changed. Answered with 403:
+    /// the caller is authorized, just not from where it is.
+    #[error(
+        "{id} was imported, so {} is the user's own original file, not a copy Lightweight made. Deleting an imported original is only allowed from the machine running the gateway — not from another machine, through a proxy, or with any API key, administrative or not. Nothing was changed. On that machine, use Delete in the Lightweight app or `hermes models remove {id} --delete`; from here, remove it from the list instead, which keeps the file",
+        path.display()
+    )]
+    ImportedFileNeedsLocalRequest { id: String, path: PathBuf },
+
     /// The record no longer names the path the caller confirmed.
     #[error(
         "{id} now names {} rather than {}, the file that was confirmed; nothing was changed. Review the model and confirm again",
@@ -126,6 +135,14 @@ pub enum CatalogError {
         expected_bytes: u64,
         actual_bytes: u64,
     },
+
+    /// What was at the model's path when it was checked is not what is there
+    /// now: the file, or a directory on its path, was replaced in between.
+    #[error(
+        "the file of {id} at {}, or a folder on its path, changed while it was being deleted, so it is no longer the file that was checked and it was not deleted. Nothing was changed",
+        path.display()
+    )]
+    ModelFileReplaced { id: String, path: PathBuf },
 
     /// Another catalog record names the same file.
     #[error(
@@ -212,9 +229,11 @@ impl Actionable for CatalogError {
             },
             Self::StorageConfigUnreadable { .. } => "storage_config_unreadable",
             Self::ImportedFileNeedsConfirmation { .. } => "imported_file_confirmation_required",
+            Self::ImportedFileNeedsLocalRequest { .. } => "imported_file_local_only",
             Self::ModelPathChanged { .. } => "model_path_changed",
             Self::ModelFileNotRegular { .. } => "model_file_not_regular",
             Self::ModelFileChanged { .. } => "model_file_changed",
+            Self::ModelFileReplaced { .. } => "model_file_replaced",
             Self::ModelFileShared { .. } => "model_file_shared",
             Self::ModelFileUnreachable { .. } => "model_file_unreachable",
             Self::ModelFileNotDeleted { .. } => "model_file_not_deleted",
@@ -242,9 +261,11 @@ impl Actionable for CatalogError {
             // Refusals made before anything changed: retrying unchanged is
             // refused again, and the message says what would succeed.
             Self::ImportedFileNeedsConfirmation { .. }
+            | Self::ImportedFileNeedsLocalRequest { .. }
             | Self::ModelPathChanged { .. }
             | Self::ModelFileNotRegular { .. }
             | Self::ModelFileChanged { .. }
+            | Self::ModelFileReplaced { .. }
             | Self::ModelFileShared { .. }
             | Self::ModelFileUnreachable { .. } => ErrorKind::InvalidRequest,
             Self::ModelFileNotDeleted { .. } | Self::ModelFileDeletedCatalogNotSaved { .. } => {
@@ -306,9 +327,16 @@ impl Actionable for CatalogError {
                     },
                 )]
             }
+            Self::ImportedFileNeedsLocalRequest { .. } => vec![Remedy::new(
+                "Delete it on the machine running the gateway, or remove it from the list only, keeping the file",
+                RemedyAction::OpenSettings {
+                    section: SettingsSection::Models,
+                },
+            )],
             Self::ModelFileShared { .. }
             | Self::ModelFileNotRegular { .. }
             | Self::ModelFileChanged { .. }
+            | Self::ModelFileReplaced { .. }
             | Self::ModelFileUnreachable { .. } => vec![Remedy::new(
                 "Remove it from the list only, keeping the file, or deal with the file yourself",
                 RemedyAction::OpenSettings {
@@ -332,6 +360,15 @@ impl Actionable for CatalogError {
             )],
             Self::Download(err) => err.remedies(),
             _ => Vec::new(),
+        }
+    }
+
+    fn http_status(&self) -> u16 {
+        match self {
+            // Authorized, but not from here: 403, the same status the gateway
+            // gives every other machine-only control.
+            Self::ImportedFileNeedsLocalRequest { .. } => 403,
+            other => other.kind().http_status(),
         }
     }
 }

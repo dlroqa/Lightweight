@@ -10,7 +10,9 @@ The question this answers: what happens to keys an operator already has?
    nothing it did not have (keys, bind and storage stay machine-only). Listing
    and serving do not rewrite the key file.
 3. From the network the legacy key can still manage models and still infer; a
-   static `--api-key` keeps full access too.
+   static `--api-key` keeps full access too. It cannot delete the file v0.9.0
+   imported (an imported original is deleted only from this machine), which
+   v0.9.0 could not do from anywhere either.
 4. The operator narrows the legacy key to inference from this machine; from
    then on model management is refused to it and inference still works. A new
    admin key can be created alongside.
@@ -91,6 +93,9 @@ def main() -> None:
         check(renamed.status == 200, f"legacy key: can still rename a model ({renamed.status})")
         check(call("GET", remote("/api/v1/models"), key=STATIC).status == 200, "static --api-key: still manages models")
         # ... and nothing was added.
+        far = call("DELETE", remote(f"/api/v1/models/{model_id}?delete_file=true&confirm_imported_file=true"), key=L)
+        check(far.status == 403 and far.code == "imported_file_local_only" and fixture.is_file(),
+              f"legacy key: the file v0.9.0 imported is not deleted from the network ({far.status} {far.code})")
         minted = call("POST", remote("/api/v1/gateway/keys"), key=L, body={"name": "x"})
         check(minted.status == 403 and minted.code == "local_only",
               f"legacy key: still cannot mint keys from the network ({minted.code})")

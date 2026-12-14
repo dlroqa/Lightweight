@@ -1087,6 +1087,81 @@ async fn an_authenticated_caller_sees_everything() {
 }
 
 #[tokio::test]
+async fn an_inference_key_is_told_the_context_and_only_an_admin_key_the_path() {
+    ensure_provider();
+    // An inference-only key belongs to an app that chats. It needs the context
+    // to size its prompts, which it gets exactly as before; where the weights
+    // sit on this machine's disk is an operator's fact, so the path, and the
+    // engine's own answer that also carries one, go to administrative keys only.
+    let dir = lightweight_gguf::fixture::TempDir::new("props-scopes");
+    let store = lightweight_store::ApiKeyStore::new(dir.path().join("api-keys.json"));
+    let (_, inference) = store
+        .create(
+            "chat-app",
+            lightweight_store::RateLimit::default(),
+            lightweight_store::KeyScope::Inference,
+        )
+        .expect("an inference key");
+    let (_, admin) = store
+        .create(
+            "operator",
+            lightweight_store::RateLimit::default(),
+            lightweight_store::KeyScope::Admin,
+        )
+        .expect("an admin key");
+    let harness = Harness::start(
+        MockConfig {
+            engine_props: Some(serde_json::json!({
+                "total_slots": 4,
+                "model_path": "/engine/side/model.gguf",
+            })),
+            ..MockConfig::default()
+        },
+        GatewayConfig {
+            auth: AuthPolicy::Required {
+                static_key: None,
+                named: store.list().expect("list keys"),
+            },
+            ..GatewayConfig::default()
+        },
+    )
+    .await;
+    let props = |key: String| {
+        let request = Harness::client()
+            .get(format!("{}/props", harness.base))
+            .header("Authorization", format!("Bearer {key}"));
+        async move {
+            let response = request.send().await.expect("request");
+            assert_eq!(response.status().as_u16(), 200);
+            response.json::<Value>().await.expect("json")
+        }
+    };
+
+    let chat = props(inference).await;
+    // What the Hermes agent's llama.cpp probe reads, and what it detects the
+    // endpoint by, are both still there.
+    assert_eq!(chat["default_generation_settings"]["n_ctx"], N_CTX);
+    assert_eq!(chat["total_slots"], 1);
+    assert!(chat["build_info"].is_string(), "{chat}");
+    assert!(
+        chat.get("model_path").is_none(),
+        "the model path reached an inference-only key: {chat}"
+    );
+    assert!(
+        chat.get("hermes").is_none(),
+        "the engine's own props, path included, reached an inference-only key: {chat}"
+    );
+
+    let operator = props(admin).await;
+    assert_eq!(operator["default_generation_settings"]["n_ctx"], N_CTX);
+    assert_eq!(operator["model_path"], "/mock/model.gguf");
+    assert_eq!(
+        operator["hermes"]["engine"]["model_path"],
+        "/engine/side/model.gguf"
+    );
+}
+
+#[tokio::test]
 async fn the_api_key_cannot_be_printed_by_accident() {
     ensure_provider();
     // `GatewayState` is the thing most likely to be written into a log line as

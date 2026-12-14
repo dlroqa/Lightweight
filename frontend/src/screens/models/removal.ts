@@ -15,6 +15,12 @@
  *   file is the user's *original* — an import never copies it — so deleting it
  *   carries its own, stronger warning, and only that dialog sends the
  *   Gateway's separate `confirm_imported_file`.
+ * - An imported original is deleted only for a request from the computer
+ *   running the Gateway (`imported_file_local_only` otherwise), whatever key
+ *   the page holds. The dialog says so every time, and when the page itself is
+ *   plainly on another computer it says so first and keeps the button
+ *   disabled, pointing at “Remove from list…”. The Gateway decides; the page
+ *   only avoids asking for a confirmation that would be refused.
  * - The dialog sends the path it showed as `expected_path`, so a confirmation
  *   given for one file can never be applied to another.
  * - A model whose file is not found is removed from the list only: no file is
@@ -60,6 +66,22 @@ export function runningOperation(jobs: readonly Job[], kind: RemovalKind = "dele
   return `${what}. Wait for it to finish, or cancel it, then ${then}.`;
 }
 
+/** Where the page asking for the removal is. */
+export interface RemovalContext {
+  /**
+   * Whether the page was loaded from this computer's loopback address — the
+   * desktop app always is. Only a hint: the Gateway makes the real decision,
+   * from the connection, and its refusal is shown if the hint was wrong.
+   */
+  onGatewayMachine: boolean;
+}
+
+const ON_GATEWAY_MACHINE: RemovalContext = { onGatewayMachine: true };
+
+/** Why an imported original cannot be deleted from a page elsewhere. */
+export const IMPORTED_LOCAL_ONLY =
+  "An imported original can only be deleted on the computer running the Gateway, and this page is open on another one. To take the model off the list and keep the file, cancel and choose “Remove from list…”.";
+
 export interface RemovalPlan {
   kind: RemovalKind;
   /** The dialog's heading. */
@@ -88,7 +110,12 @@ export interface RemovalPlan {
 }
 
 /** Everything the confirmation dialog says, decided in one place. */
-export function removalPlan(model: CatalogRow, jobs: readonly Job[], kind: RemovalKind = "delete"): RemovalPlan {
+export function removalPlan(
+  model: CatalogRow,
+  jobs: readonly Job[],
+  kind: RemovalKind = "delete",
+  context: RemovalContext = ON_GATEWAY_MACHINE,
+): RemovalPlan {
   const name = displayName(model);
   const downloaded = isDownloaded(model);
   const missing = model.state === "missing";
@@ -142,6 +169,9 @@ export function removalPlan(model: CatalogRow, jobs: readonly Job[], kind: Remov
       `“${name}” will be removed from your models, and the original file below (${bytes(model.bytes)}) will be permanently deleted from disk. This cannot be undone.`,
     );
     consequences.push("To keep the file, cancel and choose “Remove from list…” instead.");
+    consequences.push(
+      "An imported original can only be deleted on the computer running the Gateway — never from another computer, whatever key it uses.",
+    );
     pathLabel = "Your original file — will be deleted";
     confirm = "Delete model and original file";
     deletes = true;
@@ -151,9 +181,12 @@ export function removalPlan(model: CatalogRow, jobs: readonly Job[], kind: Remov
   }
 
   const verb = kind === "delete" ? "delete it" : "remove it from the list";
-  const blocked = loaded
-    ? `“${name}” is loaded. Unload it in Model settings first — unloading stops any reply it is generating — then ${verb}.`
-    : runningOperation(jobs, kind);
+  const elsewhere = deletes && !downloaded && !context.onGatewayMachine;
+  const blocked = elsewhere
+    ? IMPORTED_LOCAL_ONLY
+    : loaded
+      ? `“${name}” is loaded. Unload it in Model settings first — unloading stops any reply it is generating — then ${verb}.`
+      : runningOperation(jobs, kind);
 
   return {
     kind,

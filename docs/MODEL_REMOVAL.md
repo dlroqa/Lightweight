@@ -10,6 +10,7 @@ on purpose, and only one of them ever touches a file on disk.
 | Panel | row menu → *Delete model…* (drawn in red) | row menu → *Remove from list…* |
 | HTTP | `DELETE /api/v1/models/{id}?delete_file=true` | `DELETE /api/v1/models/{id}` |
 | Report | `"operation": "delete"` | `"operation": "catalog_only"`, `"file": "kept"` |
+| Who may | downloaded file: any administrative caller, from anywhere; **imported original: only on the machine running the Gateway** | any administrative caller, from anywhere |
 
 A list-only removal is never described or reported as a deletion.
 
@@ -26,6 +27,11 @@ first.
   Lightweight did not make a copy, and the file you imported is the one that
   will be deleted from disk. The button reads *Delete model and original file*,
   and only this dialog sends the Gateway's separate `confirm_imported_file`.
+  The dialog also says that an imported original can only be deleted on the
+  computer running the Gateway (see [below](#imported-originals-only-on-this-machine)).
+  The desktop app always runs there. A browser on another computer is told so
+  before confirming, the button stays disabled, and the dialog points at
+  *Remove from list…*, which works from anywhere.
 - **File not found** at the recorded location: the dialog says no file was
   found, so only the list entry is removed. The panel sends a list-only removal;
   nothing on disk is touched.
@@ -61,7 +67,38 @@ one the catalog record names.
 
 `confirm_imported_file` is a separate flag so that an older client, whose
 `delete_file=true` only ever meant "the file you downloaded", cannot delete an
-imported original by accident.
+imported original by accident. It is necessary but not sufficient: the request
+must also come from this machine.
+
+### Imported originals: only on this machine
+
+An imported model's file is the user's own original, and may be the only
+copy. Deleting it is refused — `403`, `imported_file_local_only`, nothing
+changed — for any request that does not come from the machine running the
+Gateway, **whatever key it carries**, administrative and static `--api-key`
+included. A key proves who is asking, not where they are; destroying the
+user's own file needs someone at that machine. The refusal is checked before
+the confirmation, so a remote caller is told the one thing that would work
+rather than asked for a confirmation that cannot help, and the message says
+what can be done instead: remove the model from the list (which keeps the
+file), from anywhere; or delete it on the Gateway's machine with the desktop
+app or `hermes models remove <id> --delete`.
+
+A file Lightweight downloaded is not affected: an administrative key deletes
+it from anywhere, because it can be downloaded again.
+
+"This machine" is decided by the same check as creating keys, changing the bind
+addresses and moving model storage, so there is one answer to the question:
+
+| Request | This machine? |
+|---|---|
+| desktop app; a browser at `127.0.0.1` / `localhost` on the Gateway's machine; `hermes models remove` (which always talks to the Gateway over loopback, or to the catalog file directly when no Gateway runs) | yes |
+| another computer, directly | no |
+| relayed by a tunnel to a Gateway started with `--behind-proxy` (the request carries `CF-Connecting-IP`) | no |
+| forged `CF-Connecting-IP`, `X-Forwarded-For` or local-control headers from another computer | no — not read from a non-loopback peer |
+| a browser on the Gateway's machine using its **LAN address** (e.g. `http://192.168.1.5:…`) | no — the connection is not loopback; use `127.0.0.1` |
+| an SSH port-forward to the Gateway's loopback port | yes — whoever can do that already has a login on the machine |
+| a tunnel on this machine **without** `--behind-proxy` | yes for everything relayed — the same unsupported configuration that makes every relayed request local for keys and bind settings (the Gateway logs a warning) |
 
 ### Success: `200`
 
@@ -95,10 +132,12 @@ Every error has the usual envelope (`error.code`, `error.message`,
 | `unknown_model` | 404 | No model by that id or alias. | No |
 | `model_in_use` | 400 | The model is the one loaded. Unload it first. | No |
 | `model_operation_in_progress` | 429 | A download, import or load is running. Refused, never queued; the running operation is not cancelled. | No |
-| `imported_file_confirmation_required` | 400 | `delete_file=true` on an imported model without `confirm_imported_file=true`. | No |
+| `imported_file_local_only` | 403 | `delete_file=true` on an imported model from anywhere but this machine (see above), with or without `confirm_imported_file`. | No |
+| `imported_file_confirmation_required` | 400 | `delete_file=true` on an imported model, from this machine, without `confirm_imported_file=true`. | No |
 | `model_path_changed` | 400 | `expected_path` is not the path the record names now. | No |
 | `model_file_not_regular` | 400 | Something other than a regular file is at the path: a symbolic link, a directory, a device. A link is never followed and never removed. | No |
 | `model_file_changed` | 400 | The file's size is not the size recorded: whatever is there is not the file the user saw. | No |
+| `model_file_replaced` | 400 | Between the checks and the delete, the file — or a folder on its path — was replaced, removed or swapped for a link, so what is there is no longer what was checked (see [below](#the-race-between-checking-and-deleting)). | No |
 | `model_file_shared` | 400 | Another catalog entry names the same file (by path, or once both are resolved). | No |
 | `model_file_unreachable` | 400 | Neither the file nor its directory is there — most likely a drive that is not connected — so "already deleted" would be a guess. | No |
 | `model_file_not_deleted` | 500 | The file is marked read-only (refused before anything changes, on every platform), or the operating system refused the delete: permissions, read-only media, a file held open (Windows). | No |
@@ -123,8 +162,9 @@ one invariant that matters holds at every instant, including a crash between
 the two: **while the file exists, its record exists.**
 
 1. Every check above runs first, before anything changes.
-2. The file is deleted — with a plain single-file delete, never anything
-   recursive, and never the directory.
+2. The file is deleted — a single-file delete, never anything recursive, and
+   never the directory — through the identities taken during the checks (see
+   below), not by looking the path up again.
 3. Only then is the record removed and the catalog saved (atomically: a
    temporary file, then a rename).
 
@@ -143,16 +183,42 @@ The opposite order — save, then delete — is what this replaced: a crash or a
 failed delete after the save could leave a file on disk that no record names,
 which no retry could find again.
 
-The checks and the delete are not one atomic step either. Between the check
-that the path is a regular file and the delete, another program could put a
-link there; the delete then removes the link itself, never what it points at.
-A program that replaced one of the *directories* on the path with a link in
-that same instant could redirect the delete to a file of the same name
-elsewhere; closing that gap fully needs directory-handle deletes, which not
-every supported platform offers. Both need another program racing the
-removal at the exact moment, inside a folder it can already write to.
-The Gateway holds its single model-operation lock for the whole removal, so no
-download, import or load of Lightweight's own can interleave.
+### The race between checking and deleting
+
+The checks and the delete are not one atomic step either; no filesystem offers
+"delete this path only if it is still what I checked". The danger is not the
+file itself but the path to it: a program that could write to a folder on the
+path could, between the checks and the delete, swap a folder for a link to
+somewhere else, and a delete that looked the path up again would remove a file
+of the same name there — one that was never checked, possibly one that program
+could not have deleted itself.
+
+So the delete never looks the path up again. During the checks Lightweight
+records *which* file it checked — and on Linux and macOS which folder holds it —
+by identities no rename or link can forge, takes them again after the checks to
+be sure every check was about that one file, and deletes only through them:
+
+| Platform | How the file is deleted | What is left |
+|---|---|---|
+| Linux, macOS | The folder is opened once and compared with the folder checked (device and inode). The entry is read *inside that open folder* without following a link (`fstatat`) and compared with the file checked, then unlinked from that same open folder (`unlinkat`). Swapping the folder, or any folder above it, for a link or another folder changes nothing: the open folder is the checked one, or the identities disagree and nothing is deleted (`model_file_replaced`). | POSIX has no "unlink this name only if it is still this file". In the instant between the final check and the unlink, a program that can write to **the model's own folder** could rename a different file onto the model's name, and that file would be unlinked instead. Doing so needs write access to that folder — which already lets that program delete the model file itself — and the delete can still never leave that folder. |
+| Windows | The file is opened once, without following a link or junction at its name, its identity (volume serial number and file index) compared with the file checked, and the deletion set on that open handle. | Nothing that can reach a different file: the file deleted is the file checked, whatever any path now leads to. One narrow case remains: Windows removes the *name* the handle was opened by, so if a folder on the path was swapped for a junction to a place holding another hard link to that same file, that other name is removed instead, the model's own name and its data are left, and the entry is removed — the one way a model file can outlive its entry. No other file is touched. |
+
+A file or folder that was *already* different before the request was made —
+the user moved their files, a drive was mounted somewhere else — is checked
+like any other: the identities are taken when the request is made. A storage
+location reached through a link (a drive mounted elsewhere, macOS's `/var`) is
+fine and stays deletable; what is pinned is the folder the link leads to at
+that moment, not the absence of links.
+
+The Gateway also holds its single model-operation lock for the whole removal,
+so no download, import or load of Lightweight's own can interleave.
+
+`crates/lightweight-catalog/src/removal.rs` has a test for each of these
+substitutions, made in exactly that window — the folder moved and recreated
+with a same-sized file of the same name, the file replaced, the file removed,
+and on Linux and macOS the folder, a folder higher up, or the file swapped for
+a link to a same-sized victim — each asserting the substitute survives and the
+entry is kept. A delete that looked the path up again fails every one of them.
 
 ## Windows notes
 
@@ -169,3 +235,8 @@ download, import or load of Lightweight's own can interleave.
   platform. Clear the attribute yourself if you do mean to delete the file.
 - Symbolic links and junctions at a model's path are refused
   (`model_file_not_regular`), as on other platforms.
+- The delete is made on an open handle to the file that was checked (see
+  [above](#the-race-between-checking-and-deleting)). That handle shares read,
+  write and delete access, so it never blocks another program; a program that
+  holds the file open *without* sharing delete access still makes the delete
+  fail with `model_file_not_deleted`, as before.

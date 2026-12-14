@@ -1,6 +1,6 @@
 [package]
 name = "lightweight-sys"
-description = "The workspace's only platform FFI: memory, CPU topology, disk and addresses on macOS and Windows."
+description = "The workspace's only platform FFI: memory, CPU topology, disk and addresses on macOS and Windows, and handle-based file deletion on Windows."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

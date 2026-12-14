@@ -1003,6 +1003,132 @@ async fn an_inference_key_cannot_delete_a_model_or_its_file() {
     }
 }
 
+/// Every credential that may manage models.
+const ADMINISTRATIVE: [Credential; 3] = [Credential::Admin, Credential::Legacy, Credential::Static];
+
+#[tokio::test]
+async fn an_imported_original_is_deleted_only_from_this_machine() {
+    ensure_provider();
+    // The fixture was imported: its file is the user's own original. A key
+    // proves who is asking, not where they are, so no key of any kind — from
+    // another machine, through the tunnel, or with headers claiming loopback —
+    // deletes it; the person deleting it has to be at this machine.
+    let gateway = Gateway::start("key-scopes-imported-origin", true).await;
+    let id = gateway.model_id.clone();
+    let forged: &[(&str, &str)] = &[
+        ("cf-connecting-ip", "127.0.0.1"),
+        ("x-forwarded-for", "127.0.0.1"),
+        (LOCAL_CONTROL_HEADER, "1"),
+    ];
+    for origin in [Origin::Remote, Origin::Proxied] {
+        for credential in ADMINISTRATIVE {
+            for flags in [
+                "delete_file=true",
+                "delete_file=true&confirm_imported_file=true",
+            ] {
+                for headers in [&[][..], forged] {
+                    let response = gateway
+                        .send(
+                            origin,
+                            "DELETE",
+                            &format!("/api/v1/models/{id}?{flags}"),
+                            gateway.bearer(credential).as_deref(),
+                            None,
+                            headers,
+                        )
+                        .await;
+                    let context = format!("{origin:?} {credential:?} {flags} {headers:?}");
+                    assert_eq!(response.status().as_u16(), 403, "{context}");
+                    let body: Value = response.json().await.expect("json");
+                    assert_eq!(
+                        body["error"]["code"], "imported_file_local_only",
+                        "{context}: {body}"
+                    );
+                    let message = body["error"]["message"].as_str().unwrap_or_default();
+                    assert!(
+                        message.contains("machine running the gateway"),
+                        "{context}: the refusal must say where it can be done: {message}"
+                    );
+                    assert!(
+                        message.contains("remove it from the list"),
+                        "{context}: the refusal must say what can be done instead: {message}"
+                    );
+                    assert!(
+                        gateway.model_is_intact().await,
+                        "{context}: the imported original was touched"
+                    );
+                }
+            }
+        }
+    }
+
+    // From this machine the confirmation is still its own step...
+    let unconfirmed = gateway
+        .send(
+            Origin::Local,
+            "DELETE",
+            &format!("/api/v1/models/{id}?delete_file=true"),
+            None,
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(unconfirmed.status().as_u16(), 400);
+    let body: Value = unconfirmed.json().await.expect("json");
+    assert_eq!(
+        body["error"]["code"], "imported_file_confirmation_required",
+        "{body}"
+    );
+    assert!(gateway.model_is_intact().await);
+
+    // ...and with it, the original is deleted.
+    let confirmed = gateway
+        .send(
+            Origin::Local,
+            "DELETE",
+            &format!("/api/v1/models/{id}?delete_file=true&confirm_imported_file=true"),
+            None,
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(confirmed.status().as_u16(), 200);
+    let report: Value = confirmed.json().await.expect("json");
+    assert_eq!(report["file"], "deleted", "{report}");
+    assert_eq!(report["imported"], true, "{report}");
+    assert!(
+        !gateway.model_path.exists(),
+        "the original is still on disk"
+    );
+}
+
+#[tokio::test]
+async fn an_admin_key_from_another_machine_can_still_remove_an_imported_model_from_the_list() {
+    ensure_provider();
+    // The restriction is on destroying the user's file, not on managing the
+    // catalog: removing the entry, which keeps the file, works from anywhere an
+    // administrative key does.
+    let gateway = Gateway::start("key-scopes-imported-list-only", true).await;
+    let response = gateway
+        .send(
+            Origin::Remote,
+            "DELETE",
+            &format!("/api/v1/models/{}", gateway.model_id),
+            gateway.bearer(Credential::Admin).as_deref(),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(response.status().as_u16(), 200);
+    let report: Value = response.json().await.expect("json");
+    assert_eq!(report["file"], "kept", "{report}");
+    assert_eq!(report["operation"], "catalog_only", "{report}");
+    assert!(
+        gateway.model_path.is_file(),
+        "a list-only removal touched the file"
+    );
+}
+
 // --- Bypass attempts -----------------------------------------------------------
 
 /// Administrative reads an inference key must never reach, whatever it adds.

@@ -594,6 +594,12 @@ enum ModelsAction {
         /// An imported file is your own original: Lightweight referenced it
         /// where it was and never made a copy, so deleting it destroys it.
         /// This flag is the only non-interactive way to authorize that.
+        ///
+        /// Works only on the machine running the gateway, which is where this
+        /// command always runs. The gateway refuses to delete an imported
+        /// original for any request from another machine or through a proxy,
+        /// whatever API key it carries; from there, remove the model from the
+        /// list instead.
         #[arg(long, requires_all = ["delete", "yes"])]
         delete_imported_original: bool,
     },

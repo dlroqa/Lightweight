@@ -27,6 +27,7 @@ use crate::catalog::Catalog;
 use crate::jobs::{Job, JobKind, JobState, Subject};
 use crate::manager::{self, LoadOptions, ManagerError, ModelManager};
 use crate::routes::authorize;
+use crate::scheduler::PeerKey;
 use crate::state::GatewayState;
 use crate::system::Probed;
 
@@ -523,6 +524,9 @@ pub struct RemoveQuery {
     /// it. A separate flag on purpose: an older client's `delete_file=true`
     /// only ever meant a file Lightweight downloaded, and must not be enough
     /// to destroy an imported original. Ignored for downloaded models.
+    ///
+    /// Necessary, not sufficient: an imported original is only deleted for a
+    /// request from this machine (`imported_file_local_only`, 403, otherwise).
     #[serde(default)]
     pub confirm_imported_file: bool,
     /// The path the caller showed the user. A precondition only: the removal
@@ -538,11 +542,18 @@ pub struct RemoveQuery {
 /// `?delete_file=true` deletes the model: its file, then its record. Without
 /// it, the record alone goes. See `docs/MODEL_REMOVAL.md` for every refusal
 /// and for the one outcome that is neither success nor "nothing changed".
+///
+/// Deleting an *imported* model's file also needs the request to come from
+/// this machine. "This machine" is decided exactly as it is for keys, the bind
+/// addresses and the storage location — [`PeerKey::is_local`], which honours a
+/// trusted proxy's forwarded client address — so there is one answer to that
+/// question, not two.
 pub async fn remove(
     State(state): State<Arc<GatewayState>>,
     Path(id): Path<String>,
     axum::extract::Query(query): axum::extract::Query<RemoveQuery>,
     headers: HeaderMap,
+    peer: PeerKey,
 ) -> Response {
     if let Some(refusal) = authorize(&state, &headers) {
         return refusal;
@@ -563,6 +574,11 @@ pub async fn remove(
     };
     let request = manager::RemovalRequest {
         file,
+        origin: if peer.is_local() {
+            manager::Origin::SameMachine
+        } else {
+            manager::Origin::Remote
+        },
         expected_path: query.expected_path.as_deref(),
     };
 

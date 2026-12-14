@@ -866,7 +866,8 @@ Without a key, a bind that other machines can reach is refused rather than
 silently exposed, and the refusal prints a generated key to use. An
 unauthenticated caller is not shut out of everything: `/health` and `/props`
 still answer with what a client needs to size a prompt, minus anything about
-this machine.
+this machine. An inference-only key is told the same; the model's path on disk
+is given only to administrative access (see `docs/KEY_SCOPES.md`).
 
 ### What address to serve on
 

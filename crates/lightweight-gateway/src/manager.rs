@@ -156,6 +156,16 @@ impl Actionable for ManagerError {
         }
     }
 
+    fn http_status(&self) -> u16 {
+        match self {
+            // A catalog refusal may carry its own status (a machine-only
+            // deletion is a 403, not its class's 400); it is kept, not
+            // flattened to the class default.
+            Self::Catalog(err) => err.http_status(),
+            other => other.kind().http_status(),
+        }
+    }
+
     fn kind(&self) -> ErrorKind {
         match self {
             Self::Catalog(err) => err.kind(),
@@ -208,7 +218,7 @@ impl Actionable for ManagerError {
 /// `hermes models remove` share one removal core
 /// ([`lightweight_catalog::removal`]), and a second copy of "what became of
 /// the file" here would be a second answer waiting to disagree with it.
-pub use lightweight_catalog::removal::{FileAction, Removal, RemovalRequest, RemovedFile};
+pub use lightweight_catalog::removal::{FileAction, Origin, Removal, RemovalRequest, RemovedFile};
 
 /// The catalog, and the operations that change it.
 #[derive(Debug)]
@@ -1330,16 +1340,19 @@ mod tests {
         file: FileAction::Delete {
             imported_confirmed: false,
         },
+        origin: Origin::SameMachine,
         expected_path: None,
     };
     const DELETE_IMPORTED: RemovalRequest<'static> = RemovalRequest {
         file: FileAction::Delete {
             imported_confirmed: true,
         },
+        origin: Origin::SameMachine,
         expected_path: None,
     };
     const KEEP: RemovalRequest<'static> = RemovalRequest {
         file: FileAction::Keep,
+        origin: Origin::SameMachine,
         expected_path: None,
     };
 

@@ -8,7 +8,7 @@ delete a model file from disk. Scopes split that in two:
 | Scope | For | Can | Cannot |
 |---|---|---|---|
 | `inference` (default) | an app or agent that only needs to chat | send chat and completion requests; list models; read `/v1/capabilities` | download, import, load, unload, rename or delete models; benchmarks, jobs, logs, conversations, settings, metrics; any other `/api/v1` endpoint |
-| `admin` | a machine or person that manages models, e.g. a Router doing placement | everything an inference key can, plus model management (including deleting model files from disk), benchmarks, jobs, logs, conversations, settings, metrics | create, revoke or re-scope keys, change the bind addresses, move model storage — those stay limited to **this machine**, whatever the key |
+| `admin` | a machine or person that manages models, e.g. a Router doing placement | everything an inference key can, plus model management (including deleting downloaded model files from disk), benchmarks, jobs, logs, conversations, settings, metrics; `/props` with the model's path | create, revoke or re-scope keys, change the bind addresses, move model storage, delete an **imported** original file — those stay limited to **this machine**, whatever the key |
 
 ## First-time setup
 
@@ -53,12 +53,14 @@ a route is added to the router without being classified there.
 
 | Route | Requires |
 |---|---|
-| `GET /health`, `GET /props`, `GET /version` | nothing (details narrow without a valid key — any scope counts) |
+| `GET /health`, `GET /version` | nothing (`/health` details narrow without a valid key — any scope counts) |
+| `GET /props` | nothing. Everyone gets `default_generation_settings.n_ctx`, `total_slots` and `build_info` — what llama.cpp-style clients read to size prompts. The model's path on disk (`model_path`) and the engine's own properties (`hermes.engine`, which also carries a path) go only to administrative access: an admin or static key, or no key on a gateway that needs none. An inference key gets what an unauthenticated probe gets. |
 | `GET /v1/models`, `GET /v1/capabilities` | inference |
 | `POST /v1/chat/completions`, `POST /v1/completions`, `POST /api/v1/chat/completions` | inference (metered by the key's rate limit) |
 | `GET /metrics`, `GET /api/v1/metrics` | admin — the whole machine's traffic, not the caller's own |
 | every other `/api/v1/...` route: models (list, detail, import, download, load, unload, rename, `DELETE /api/v1/models/{id}` with or without `delete_file=true`), catalog, benchmarks, jobs (incl. events and cancel), system, gateway, events, requests, logs, conversations, settings, `GET` gateway config/storage/keys | admin |
 | `POST /api/v1/gateway/keys`, `DELETE /api/v1/gateway/keys/{id}`, `PUT /api/v1/gateway/keys/{id}/limit`, `PUT /api/v1/gateway/keys/{id}/scope`, `PUT /api/v1/gateway/config`, `PUT /api/v1/gateway/storage` | admin **and** a request from this machine |
+| `DELETE /api/v1/models/{id}?delete_file=true` on an **imported** model | admin **and** a request from this machine (a downloaded model's file needs only admin; see `docs/MODEL_REMOVAL.md`) |
 
 Administrative is the default: any `/api/v1` handler — including one added
 later — that calls `authorize` needs an administrative key. Only the routes
@@ -72,7 +74,11 @@ Refusals:
   `code: insufficient_scope`, with a message saying the key is inference-only
   and model management needs an administrative key;
 - a valid admin key on a machine-only route from elsewhere: `403`,
-  `code: local_only`, as before.
+  `code: local_only`, as before;
+- a valid admin key deleting an imported original from elsewhere: `403`,
+  `code: imported_file_local_only`, saying it can only be done on the machine
+  running the gateway and that removing it from the list (keeping the file)
+  works from anywhere.
 
 ## Credentials that are not named keys
 

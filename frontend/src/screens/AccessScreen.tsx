@@ -83,9 +83,9 @@ const SCOPES: Record<
   admin: {
     label: "Administrative",
     who: "For a machine or person that manages models — for example a Router doing placement.",
-    can: "Can do everything an inference key can, and also manage models (including deleting model files from disk), benchmarks, jobs, logs and metrics.",
+    can: "Can do everything an inference key can, and also manage models (including deleting downloaded model files from disk), benchmarks, jobs, logs and metrics.",
     cannot:
-      "Cannot create or revoke keys, change the bind addresses or move model storage — those stay on this machine.",
+      "Cannot create or revoke keys, change the bind addresses, move model storage or delete an imported original file — those stay on this machine.",
   },
 };
 

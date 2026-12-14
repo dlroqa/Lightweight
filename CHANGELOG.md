@@ -36,13 +36,23 @@ All notable changes to this project are documented in this file.
   from disk**, for downloaded and imported models alike, after a confirmation
   that names the model, shows the file's path and says the file will be
   permanently deleted. For an imported model the dialog says plainly that the
-  file is the user's own original, which Lightweight never copied. *Remove from
+  file is the user's own original, which Lightweight never copied, and that
+  it can only be deleted on the computer running the gateway: from any other
+  machine, through a proxy, or with any API key, the gateway refuses with 403
+  `imported_file_local_only` and nothing changes (removing it from the list
+  still works from anywhere; a downloaded model's file can be deleted with an
+  administrative key from anywhere). *Remove from
   list* is a separate operation that keeps the file and says so. A loaded model
   must be unloaded first, and removal waits for a running download, import or
   load: nothing is unloaded or cancelled for you. A symbolic link, a directory,
   a file whose size changed, a file another model also uses, a path that is not
   the one confirmed, and a folder that is not there (an unplugged drive) are all
-  refused before anything changes. The file is deleted before the entry is
+  refused before anything changes. The file is deleted through the folder and
+  file that were checked, never by looking its path up again, so a folder on
+  the path swapped for a link, or the file replaced, in the instant between
+  check and delete is refused (`model_file_replaced`) instead of redirecting
+  the delete; the narrow residual race on each platform is documented. The
+  file is deleted before the entry is
   removed, so a file is never left behind without its entry; if the catalog
   then cannot be saved, the outcome says so and deleting again finishes the
   job. `DELETE /api/v1/models/{id}` takes `delete_file`, `confirm_imported_file`
@@ -74,6 +84,13 @@ All notable changes to this project are documented in this file.
   `/metrics`, must now ask for an admin key. The static `--api-key` keeps full
   access. Downgrading to v0.9.0 or earlier ignores scopes, so every key there
   regains full model management. See `docs/KEY_SCOPES.md`.
+
+- **`/props` gives the model's path only to administrative access.** The
+  context (`default_generation_settings.n_ctx`), `total_slots` and
+  `build_info` still answer for every caller, so llama.cpp-style clients that
+  size prompts from `/props` are unaffected. `model_path` and the engine's own
+  properties are now omitted for an inference-only key, exactly as they
+  already were for an unauthenticated caller.
 
 - **`hermes models remove` deletes safely.** `--delete` (also `--delete-file`)
   now deletes the file before removing the entry, exits non-zero when it cannot,

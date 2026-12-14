@@ -149,6 +149,12 @@ pub async fn version() -> Response {
 /// llama.cpp's endpoint, answered with *our* numbers. A client that probes it
 /// must be told the same context `/v1/models` advertises; two endpoints
 /// disagreeing about the window is worse than one of them being absent.
+///
+/// | Caller | `n_ctx`, `total_slots`, `build_info` | `model_path`, `hermes.engine` |
+/// |---|---|---|
+/// | no key, or a wrong one, on a bind that needs one | yes | no |
+/// | inference-only key | yes | no |
+/// | administrative key, or a gateway that needs no key | yes | yes |
 pub async fn props(State(state): State<Arc<GatewayState>>, headers: HeaderMap) -> Response {
     let Some(model) = state.catalog.resident().await else {
         return ApiError::from_backend(&BackendError::NoModelLoaded).into_response();
@@ -162,9 +168,17 @@ pub async fn props(State(state): State<Arc<GatewayState>>, headers: HeaderMap) -
     // probes this endpoint, and a 401 would degrade that into a guess. The
     // context and the slot count are what it came for; the filesystem path is
     // not.
-    let body = if is_authorized(&state, &headers) {
+    //
+    // The path, and the engine's own answer that also carries it, go only to
+    // administrative access (an admin key, or no key on a gateway that needs
+    // none). An inference-only key is handed to an app that chats; where the
+    // weights sit on this machine's disk is an operator's fact, so that key
+    // gets exactly what an unauthenticated probe gets. Inference clients lose
+    // nothing: they read `default_generation_settings.n_ctx`, which every
+    // caller is given.
+    let body = if authorize(&state, &headers).is_none() {
         // The engine's own answer, for whoever is diagnosing a disagreement
-        // between what was asked for and what is being served. Authorized
+        // between what was asked for and what is being served. Administrative
         // callers only, and not because it is secret: it carries the engine's
         // model path, which is the one thing `redacted` exists to remove.
         match state.backend.engine_props().await {
