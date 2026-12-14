@@ -1,20 +1,35 @@
 /**
- * What deleting a model from the Models table will do, said before it is done.
+ * What deleting a model, or removing it from the list, will do — said before
+ * it is done, and said truthfully after.
  *
  * Kept free of React so the rules can be tested on their own (`npm run test`).
- * Every rule here mirrors one the gateway enforces; the panel only says it
- * first, so nobody confirms something the gateway would then refuse:
+ * Every rule here mirrors one the Gateway enforces (see docs/MODEL_REMOVAL.md);
+ * the panel only says it first, so nobody confirms something the Gateway
+ * would then refuse:
  *
- * - a downloaded model's file is Lightweight's own, and is deleted with it;
- * - an imported model's file is the user's, and is never deleted — the
- *   gateway refuses that by design (`is_ours_to_delete`), so it is not offered;
- * - a loaded model is not removed until it is unloaded, and unloading is the
- *   user's own explicit step, never a side effect of deleting;
- * - while a download, import or load runs, removal waits for it.
+ * - There are two operations, never blurred. **Delete model** removes the
+ *   entry *and* deletes the model file from disk. **Remove from list** removes
+ *   the entry only and never touches the file. A list-only removal is never
+ *   described, or reported, as a deletion.
+ * - A downloaded model's file is Lightweight's own copy. An imported model's
+ *   file is the user's *original* — an import never copies it — so deleting it
+ *   carries its own, stronger warning, and only that dialog sends the
+ *   Gateway's separate `confirm_imported_file`.
+ * - The dialog sends the path it showed as `expected_path`, so a confirmation
+ *   given for one file can never be applied to another.
+ * - A model whose file is not found is removed from the list only: no file is
+ *   deleted, and the dialog says so.
+ * - A loaded model is not removed until it is unloaded, and unloading is the
+ *   user's own explicit step, never a side effect of deleting.
+ * - While a download, import or load runs, removal waits for it; nothing is
+ *   cancelled from here.
  */
 
 import { bytes } from "../../api/format.ts";
-import type { CatalogRow, Job, RemovalReport } from "../../api/types.ts";
+import type { CatalogRow, Job, RemovalOptions, RemovalReport } from "../../api/types.ts";
+
+/** Which of the two operations the dialog is for. */
+export type RemovalKind = "delete" | "list-only";
 
 /** The name the table leads with: the alias when there is one. */
 export function displayName(model: Pick<CatalogRow, "alias" | "name">): string {
@@ -22,40 +37,50 @@ export function displayName(model: Pick<CatalogRow, "alias" | "name">): string {
 }
 
 /**
- * Whether the model's file is one Lightweight downloaded, and so may delete.
+ * Whether the model's file is one Lightweight downloaded.
  *
- * A row with no `source` (a gateway older than the field) counts as imported:
- * the cost of guessing wrong that way is a file left behind, not a file lost.
+ * A row with no `source` (a Gateway older than the field) counts as imported,
+ * so it gets the stronger warning: the cost of guessing wrong that way is one
+ * more sentence of caution, not a file the user did not know was theirs.
  */
 export function isDownloaded(model: Pick<CatalogRow, "source">): boolean {
   return model.source?.kind === "link" || model.source?.kind === "manifest";
 }
 
-/** Job kinds that hold the gateway's one model operation. */
+/** Job kinds that hold the Gateway's one model operation. */
 const EXCLUSIVE = new Set(["download", "import", "load"]);
 
 /** Why removal must wait for a running job, or `null` when nothing runs. */
-export function runningOperation(jobs: readonly Job[]): string | null {
+export function runningOperation(jobs: readonly Job[], kind: RemovalKind = "delete"): string | null {
   const running = jobs.find((job) => job.status.state === "running" && EXCLUSIVE.has(job.kind));
   if (!running) return null;
   const what =
     running.kind === "load" ? "A model is being loaded" : running.kind === "import" ? "A model is being imported" : "A model is downloading";
-  return `${what}. Wait for it to finish, or cancel it, then delete this model.`;
+  const then = kind === "delete" ? "delete this model" : "remove this model from the list";
+  return `${what}. Wait for it to finish, or cancel it, then ${then}.`;
 }
 
 export interface RemovalPlan {
+  kind: RemovalKind;
   /** The dialog's heading. */
   title: string;
+  /**
+   * The imported-original warning, shown apart from and above everything
+   * else; `null` when there is none.
+   */
+  warning: string | null;
   /** What will happen, one sentence each, in order. */
   consequences: string[];
   /** The file the plan is about, shown on its own line; `null` for none. */
   path: string | null;
   /** How the path is introduced, e.g. "File to delete". */
   pathLabel: string;
+  /** Whether the path is about to be deleted (drawn in the danger colour). */
+  pathDeleted: boolean;
   /** The confirm button's label. */
   confirm: string;
-  /** What to ask the gateway for. */
-  deleteFile: boolean;
+  /** What to ask the Gateway for. */
+  request: RemovalOptions;
   /** Why the confirm button is disabled right now, or `null`. */
   blocked: string | null;
   /** Whether the block is the model being loaded (the dialog then offers settings). */
@@ -63,62 +88,138 @@ export interface RemovalPlan {
 }
 
 /** Everything the confirmation dialog says, decided in one place. */
-export function removalPlan(model: CatalogRow, jobs: readonly Job[]): RemovalPlan {
+export function removalPlan(model: CatalogRow, jobs: readonly Job[], kind: RemovalKind = "delete"): RemovalPlan {
   const name = displayName(model);
   const downloaded = isDownloaded(model);
   const missing = model.state === "missing";
   const loaded = model.state === "loaded";
+  const path = model.path || null;
   const consequences: string[] = [];
+  let warning: string | null = null;
+  let title: string;
+  let pathLabel: string;
+  let confirm: string;
+  let deletes = false;
 
-  if (downloaded) {
-    consequences.push(`“${name}” will be removed from your models.`);
-    if (missing) {
+  if (kind === "list-only") {
+    title = `Remove “${name}” from the list?`;
+    consequences.push(`“${name}” will be removed from your models list.`);
+    consequences.push(
+      missing
+        ? "Its file was not found at its recorded location. Nothing is deleted from disk."
+        : "Its file stays where it is, at the location below. Nothing is deleted from disk.",
+    );
+    if (downloaded && !missing) {
       consequences.push(
-        "Its downloaded file is not where it was saved — the drive may not be connected — so no file is deleted now.",
-      );
-    } else {
-      consequences.push(
-        `Its downloaded file (${bytes(model.bytes)}) will be permanently deleted from this computer. To use the model again you would download it again.`,
+        "Lightweight will no longer manage this file; delete it with your file manager if you no longer need it, or add it back with Import.",
       );
     }
-  } else {
-    consequences.push(`“${name}” will be removed from your models list only.`);
+    pathLabel = missing ? "Recorded location (no file found)" : "File (kept)";
+    confirm = "Remove from list";
+  } else if (missing) {
+    // Nothing to delete: the entry goes, and the dialog says that is all.
+    title = `Remove “${name}”?`;
     consequences.push(
-      "It was imported from a file on this computer, and that original file is kept where it is. Lightweight never deletes a file it did not download; to delete it, use your file manager.",
+      `No model file was found at the recorded location — the drive may not be connected, or the file was moved or deleted — so only the list entry for “${name}” is removed.`,
     );
+    consequences.push("Nothing is deleted from disk.");
+    pathLabel = "Recorded location (no file found)";
+    confirm = "Remove from list";
+  } else if (downloaded) {
+    title = `Delete “${name}”?`;
+    consequences.push(
+      `“${name}” will be removed from your models, and its model file (${bytes(model.bytes)}) will be permanently deleted from disk. This cannot be undone.`,
+    );
+    consequences.push("To use the model again you would download it again.");
+    pathLabel = "File to delete";
+    confirm = "Delete model and file";
+    deletes = true;
+  } else {
+    title = `Delete “${name}”?`;
+    warning =
+      "This is your own original file. You imported it from this computer, and Lightweight did not make a copy — deleting this model deletes that file from disk.";
+    consequences.push(
+      `“${name}” will be removed from your models, and the original file below (${bytes(model.bytes)}) will be permanently deleted from disk. This cannot be undone.`,
+    );
+    consequences.push("To keep the file, cancel and choose “Remove from list…” instead.");
+    pathLabel = "Your original file — will be deleted";
+    confirm = "Delete model and original file";
+    deletes = true;
   }
   if (model.alias) {
     consequences.push(`API clients will no longer be able to use the name “${model.alias}”.`);
   }
 
+  const verb = kind === "delete" ? "delete it" : "remove it from the list";
   const blocked = loaded
-    ? `“${name}” is loaded. Unload it in Model settings first — unloading stops any reply it is generating — then delete it.`
-    : runningOperation(jobs);
+    ? `“${name}” is loaded. Unload it in Model settings first — unloading stops any reply it is generating — then ${verb}.`
+    : runningOperation(jobs, kind);
 
   return {
-    title: downloaded ? `Delete “${name}”?` : `Remove “${name}”?`,
+    kind,
+    title,
+    warning,
     consequences,
-    path: model.path || null,
-    pathLabel: downloaded ? (missing ? "Recorded location" : "File to delete") : "Original file (kept)",
-    confirm: downloaded && !missing ? "Delete model and file" : "Remove model",
-    deleteFile: downloaded,
+    path,
+    pathLabel,
+    pathDeleted: deletes,
+    confirm,
+    request: {
+      deleteFile: deletes,
+      confirmImportedFile: deletes && !downloaded,
+      expectedPath: path,
+    },
     blocked,
     loaded,
   };
 }
 
-/** The sentence shown once the gateway has answered a removal. */
+/** The sentence shown once the Gateway has answered a removal. */
 export function removalOutcome(model: CatalogRow, report: RemovalReport): string {
   const name = displayName(model);
   const where = report.path ?? model.path;
-  // Older gateways send only `file_deleted`.
+  // Older Gateways send only `file_deleted`.
   const file = report.file ?? (report.file_deleted ? "deleted" : "kept");
+  const imported = report.imported ?? !isDownloaded(model);
   switch (file) {
     case "deleted":
-      return `Deleted “${name}” and its downloaded file.`;
+      return imported
+        ? `Deleted “${name}” and your original file at ${where}.`
+        : `Deleted “${name}” and its downloaded file.`;
     case "already_missing":
-      return `Removed “${name}”. Its file was already gone, so nothing was deleted.`;
+      return `Removed “${name}”. Its file was already gone, so nothing was deleted from disk.`;
     default:
-      return `Removed “${name}” from your models. Its file was kept at ${where}.`;
+      return model.state === "missing"
+        ? `Removed “${name}” from your models. No file was found, so nothing was deleted from disk.`
+        : `Removed “${name}” from your models. Its file was kept at ${where}; nothing was deleted from disk.`;
   }
+}
+
+/**
+ * Codes for a removal the Gateway refused before changing anything, whatever
+ * their status. Every 4xx refusal is one too; these are the 5xx ones that
+ * still provably changed nothing (see docs/MODEL_REMOVAL.md).
+ */
+const UNCHANGED_FAILURES = new Set(["model_file_not_deleted", "io_error"]);
+
+/** The code for a deletion that happened while the list entry stayed. */
+export const PARTIAL_REMOVAL = "model_file_deleted_catalog_not_saved";
+
+/**
+ * What to say before a failed removal's own message, or `null` for nothing.
+ *
+ * "Nothing was removed." is a claim, so it is made only where it is proven:
+ * a Gateway refusal that changed nothing. Never for status 0 — a request
+ * whose answer never arrived proves nothing either way — and never for the
+ * one partial outcome, where the file *is* gone.
+ */
+export function failureLead(error: { status: number; code: string }, model: Pick<CatalogRow, "alias" | "name">): string | null {
+  if (error.code === PARTIAL_REMOVAL) {
+    return `The model file was deleted from disk, but “${displayName(model)}” could not be taken off the list, so it is still listed, as missing. Remove it again to finish.`;
+  }
+  if (error.status === 0) return null;
+  if ((error.status >= 400 && error.status < 500) || UNCHANGED_FAILURES.has(error.code)) {
+    return "Nothing was removed.";
+  }
+  return null;
 }

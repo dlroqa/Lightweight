@@ -268,9 +268,11 @@ jobs:
   # through the panel's menu and dialog to the real DELETE endpoint, and the
   # catalog and the files on disk are checked after each: cancel, a running
   # download, a loaded model (simulated: no engine on this runner), a real
-  # failure (a read-only models directory), an imported file kept, a
-  # downloaded file deleted, and nothing else touched. Light and dark
-  # screenshots of the menu and every dialog state.
+  # failure (a read-only models directory), an imported original deleted after
+  # its own warning, a list-only removal that keeps the file, a symbolic link
+  # refused, a downloaded file deleted, and nothing else touched. Light and
+  # dark screenshots of the menu and every dialog state, the delete dialogs
+  # also at the smallest window.
   desktop-model-actions:
     name: desktop model actions
     runs-on: ubuntu-latest

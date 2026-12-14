@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Download, FolderOpen, HardDriveDownload, RefreshCw, Settings as SettingsIcon, Trash2 } from "lucide-react";
+import { Download, FolderOpen, HardDriveDownload, ListX, RefreshCw, Settings as SettingsIcon, Trash2 } from "lucide-react";
 
 import { api, ApiError, followJob } from "../api/client";
 import { bytes, contextLength, parameters } from "../api/format";
-import type { CatalogRow, Estimate, ModelDetail } from "../api/types";
+import type { CatalogRow, Estimate, ModelDetail, RemovalOptions } from "../api/types";
 import { wasRead } from "../api/types";
 import { Card } from "../components/Card";
 import { Empty, ErrorState, Loading, Pill, Row } from "../components/Bits";
@@ -24,7 +24,7 @@ import {
 } from "./downloads/downloadModel";
 import { DeleteModelDialog } from "./models/DeleteModelDialog";
 import { RowActions } from "./models/RowActions";
-import { displayName, removalOutcome } from "./models/removal";
+import { displayName, PARTIAL_REMOVAL, removalOutcome, type RemovalKind } from "./models/removal";
 
 /** Where dismissed download outcomes are remembered for this window. */
 const DISMISSED_KEY = "hermes.models.dismissed-jobs";
@@ -132,7 +132,13 @@ export function Models() {
   // Removing a model: which one the confirmation is open for (with the button
   // that opened it, to give focus back), the request in flight, and its
   // failure. The outcome of the last removal is said once, above the table.
-  const [removing, setRemoving] = useState<{ model: CatalogRow; trigger: HTMLElement | null } | null>(null);
+  // `kind` is which of the two operations the dialog is for: "delete" (the
+  // file and the entry) or "list-only" (the entry; the file stays).
+  const [removing, setRemoving] = useState<{
+    model: CatalogRow;
+    kind: RemovalKind;
+    trigger: HTMLElement | null;
+  } | null>(null);
   const [removeWorking, setRemoveWorking] = useState(false);
   const [removeError, setRemoveError] = useState<ApiError | null>(null);
   const [removed, setRemoved] = useState<string | null>(null);
@@ -256,13 +262,13 @@ export function Models() {
     if (trigger?.isConnected) trigger.focus();
   }
 
-  async function confirmRemoval(deleteFile: boolean) {
+  async function confirmRemoval(request: RemovalOptions) {
     if (!removingRow) return;
     const model = removingRow;
     setRemoveWorking(true);
     setRemoveError(null);
     try {
-      const report = await api.removeModel(model.id, deleteFile);
+      const report = await api.removeModel(model.id, request);
       if (selected === model.id) setSelected(null);
       setRemoving(null);
       setRemoved(removalOutcome(model, report));
@@ -275,7 +281,12 @@ export function Models() {
       // lost may still have removed the model, and the dialog must not then
       // claim that nothing happened.
       const listed = await api.models().catch(() => null);
-      if (listed && !listed.some((row) => row.id === model.id)) {
+      if (error.code === PARTIAL_REMOVAL) {
+        // The file is gone and the entry is not: said as exactly that, in the
+        // dialog, which stays open on the (now missing) row so removing it
+        // again finishes the job. The list is refreshed below.
+        setRemoveError(error);
+      } else if (listed && !listed.some((row) => row.id === model.id)) {
         if (selected === model.id) setSelected(null);
         setRemoving(null);
         setRemoved(
@@ -424,10 +435,10 @@ export function Models() {
                         )
                       }
                       onSettings={() => openSettings(model.id)}
-                      onDelete={(trigger) => {
+                      onRemove={(kind, trigger) => {
                         setRemoveError(null);
                         setRemoved(null);
-                        setRemoving({ model, trigger });
+                        setRemoving({ model, kind, trigger });
                       }}
                     />
                   ))}
@@ -526,11 +537,12 @@ export function Models() {
       {removingRow && (
         <DeleteModelDialog
           model={removingRow}
+          kind={removing?.kind ?? "delete"}
           jobs={jobList}
           working={removeWorking}
           error={removeError}
           onCancel={closeRemoval}
-          onConfirm={(deleteFile) => void confirmRemoval(deleteFile)}
+          onConfirm={(request) => void confirmRemoval(request)}
           onOpenSettings={() => {
             const id = removingRow.id;
             setRemoving(null);
@@ -548,13 +560,13 @@ function ModelRow({
   selected,
   onSelect,
   onSettings,
-  onDelete,
+  onRemove,
 }: {
   model: CatalogRow;
   selected: boolean;
   onSelect: () => void;
   onSettings: () => void;
-  onDelete: (trigger: HTMLElement | null) => void;
+  onRemove: (kind: RemovalKind, trigger: HTMLElement | null) => void;
 }) {
   return (
     <tr
@@ -598,11 +610,18 @@ function ModelRow({
               icon: <SettingsIcon size={16} />,
               onSelect: () => onSettings(),
             },
+            // Two separate operations, labelled apart: only "Delete model…"
+            // deletes anything from disk, and it is the one drawn in danger.
             {
-              label: "Delete model",
+              label: "Remove from list…",
+              icon: <ListX size={16} />,
+              onSelect: (trigger) => onRemove("list-only", trigger),
+            },
+            {
+              label: "Delete model…",
               icon: <Trash2 size={16} />,
               danger: true,
-              onSelect: (trigger) => onDelete(trigger),
+              onSelect: (trigger) => onRemove("delete", trigger),
             },
           ]}
         />

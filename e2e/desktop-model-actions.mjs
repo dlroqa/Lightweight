@@ -10,10 +10,11 @@
 //
 // Per theme (light, then dark):
 //
-//   - the menu: its button's accessible name and state, both items, an opaque
-//     surface with readable text, on screen at 1440×900 and at the app's
-//     smallest window (960×640), and driven by keyboard (Enter/Space/arrows,
-//     Home/End, Escape and Tab back to the button);
+//   - the menu: its button's accessible name and state, its three items
+//     (Model settings, Remove from list…, Delete model…), an opaque surface
+//     with readable text, on screen at 1440×900 and at the app's smallest
+//     window (960×640), and driven by keyboard (Enter/Space/arrows, Home/End,
+//     Escape and Tab back to the button);
 //   - Model settings: opens the model's detail card with its alias editor and
 //     load controls, and moves focus there;
 //   - Delete model, cancelled (button, Escape): nothing changes;
@@ -23,31 +24,43 @@
 //   - a loaded model (SIMULATED: the listing is answered with that model's
 //     state set to `loaded`, because this runner has no inference engine to
 //     load the fixture with — the Gateway's own refusal of a loaded model is
-//     tested in crates/lightweight-gateway/tests/alias_surface.rs): the dialog
-//     says to unload first, offers Model settings, and never unloads;
+//     tested in crates/lightweight-gateway/tests/removal_surface.rs and
+//     alias_surface.rs): the dialog says to unload first, offers Model
+//     settings, and never unloads;
 //   - a real failure: the models directory made read-only, so deleting the
 //     file fails; the dialog shows the Gateway's error, the model and its
 //     file are still there, and a retry after the fix succeeds;
-//   - an imported model: removed from the list, its original file untouched;
+//   - deleting an imported model: the dialog warns that this is the user's
+//     own original file, never copied, and that it will be deleted from disk;
+//     after confirming, that file in IMPORT_ROOT is gone and the files beside
+//     it are untouched;
+//   - Remove from list: the entry goes, the file stays byte for byte, and the
+//     panel says so;
+//   - a symbolic link substituted at a model's path: the deletion is refused,
+//     the dialog says why, and the link's target is intact;
 //   - a downloaded model: removed and its file deleted;
+//   - the delete dialogs (downloaded and imported) at 1440×900 and at
+//     960×640, with both buttons fully inside the window;
 //   - and through all of it, nothing else changes: the other models, their
 //     files, unrelated files beside them, the models directory and the
 //     download staging directory.
 //
 // Screenshots (OUT_DIR): menu-<theme>[-960x640].png, settings-<theme>.png,
-// dialog-<theme>[-960x640].png, dialog-busy-<theme>.png,
+// dialog-<theme>.png and dialog-960x640-<theme>.png (deleting a downloaded
+// model), dialog-imported-<theme>.png and dialog-imported-960x640-<theme>.png
+// (deleting an imported original), dialog-busy-<theme>.png,
 // dialog-loaded-<theme>.png, dialog-error-<theme>.png,
-// dialog-imported-<theme>.png, deleted-<theme>.png.
+// dialog-list-only-<theme>.png, dialog-symlink-<theme>.png, deleted-<theme>.png.
 //
 // Environment: ELECTRON_BIN, APP_DIR, GATEWAY_PORT, OUT_DIR, CERT_DIR (ca.pem,
-// host.key, host.pem), FIXTURE_DIR (f1.gguf … f8.gguf, each a different size),
+// host.key, host.pem), FIXTURE_DIR (f1.gguf … f12.gguf, each a different size),
 // IMPORT_ROOT (where imported files are placed), and the app's own environment
 // (HERMES_GATEWAY_HOME, HERMES_PORT, HERMES_BIN, HERMES_WEB_ROOT,
 // SSL_CERT_FILE) passed through.
 
 import { createHash } from "node:crypto";
 import { createWriteStream } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, rename, stat, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { _electron as electron } from "playwright";
 
@@ -71,6 +84,10 @@ required("SSL_CERT_FILE");
 const TIMEOUT = Number(process.env.RENDER_SETTLE_MS ?? 30000);
 
 const PAINTED = { light: "#0f172a", dark: "#f1f5f9" };
+/** Distinct fixtures each theme's pass needs: four downloads, two imports. */
+const PER_THEME = 6;
+/** The row menu's items, in order. */
+const ITEMS = ["Model settings", "Remove from list…", "Delete model…"];
 const painted = (page) =>
   page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--text").trim().toLowerCase());
 
@@ -108,6 +125,8 @@ const byAlias = async (alias) => (await models()).find((model) => model.alias ==
 
 const sha = async (path) => createHash("sha256").update(await readFile(path)).digest("hex");
 const exists = (path) => stat(path).then(() => true, () => false);
+/** Whether `path` itself is a symbolic link (not what it points at). */
+const isLink = (path) => lstat(path).then((info) => info.isSymbolicLink(), () => false);
 
 /** WCAG contrast of two `rgb(...)`/`rgba(...)` colours (alpha ignored). */
 function contrast(a, b) {
@@ -156,7 +175,7 @@ async function main() {
     await resizeMain(app, 1440, 900);
 
     const fixtures = [];
-    for (let n = 1; n <= 8; n += 1) fixtures.push(await readFile(join(FIXTURE_DIR, `f${n}.gguf`)));
+    for (let n = 1; n <= PER_THEME * 2; n += 1) fixtures.push(await readFile(join(FIXTURE_DIR, `f${n}.gguf`)));
 
     let index = 0;
     for (const theme of ["light", "dark"]) {
@@ -164,8 +183,8 @@ async function main() {
       await page.getByText("Models", { exact: true }).first().waitFor({ timeout: TIMEOUT });
       await setTheme(app, page, theme);
       console.log(`  -- model actions (${theme}) --`);
-      await scenario({ app, page, host, at, theme, fixtures: fixtures.slice(index, index + 4) });
-      index += 4;
+      await scenario({ app, page, host, at, theme, fixtures: fixtures.slice(index, index + PER_THEME) });
+      index += PER_THEME;
       const colour = await painted(page);
       check(colour === PAINTED[theme], `${theme}: the panel painted the ${theme} theme (--text ${colour})`);
     }
@@ -219,7 +238,7 @@ async function resizeMain(app, width, height) {
 async function scenario({ app, page, host, at, theme, fixtures }) {
   const T = (message) => `${theme}: ${message}`;
   const shoot = (name) => page.screenshot({ path: join(OUT_DIR, `${name}-${theme}.png`) });
-  const [sparkBytes, keeperBytes, mineBytes, stuckBytes] = fixtures;
+  const [sparkBytes, keeperBytes, mineBytes, stuckBytes, listedBytes, linkedBytes] = fixtures;
 
   // --- the models, put in the catalog the real way ---------------------------
   async function download(file, bytes, alias) {
@@ -241,16 +260,21 @@ async function scenario({ app, page, host, at, theme, fixtures }) {
   const spark = await download(`dl-spark-${theme}.gguf`, sparkBytes, "Spark");
   const keeper = await download(`dl-keeper-${theme}.gguf`, keeperBytes, `Keeper-${theme}`);
   const stuck = await download(`dl-stuck-${theme}.gguf`, stuckBytes, "Stuck");
+  const linked = await download(`dl-linked-${theme}.gguf`, linkedBytes, `Linked-${theme}`);
   const importDir = await mkdtemp(join(IMPORT_ROOT, `lw-import-${theme}-`));
-  const minePath = join(importDir, `mine-${theme}.gguf`);
-  await writeFile(minePath, mineBytes);
-  const imported = await post("/api/v1/models/import", { path: minePath, alias: "Mine" });
-  await waitFor(T("the import finishes"), async () => {
-    const state = (await job(imported.json?.job)).status?.state;
-    return state === "succeeded" ? true : JSON.stringify((await job(imported.json?.job)).status);
-  });
-  const mine = await byAlias("Mine");
-  if (!check(spark && keeper && stuck && mine, T("four models are installed: three downloaded, one imported"))) return;
+  async function importFile(name, bytes, alias) {
+    const path = join(importDir, name);
+    await writeFile(path, bytes);
+    const started = await post("/api/v1/models/import", { path, alias });
+    await waitFor(T(`the import of ${name} finishes`), async () => {
+      const state = (await job(started.json?.job)).status?.state;
+      return state === "succeeded" ? true : JSON.stringify((await job(started.json?.job)).status);
+    });
+    return [path, await byAlias(alias)];
+  }
+  const [minePath, mine] = await importFile(`mine-${theme}.gguf`, mineBytes, "Mine");
+  const [listedPath, listed] = await importFile(`listed-${theme}.gguf`, listedBytes, `Listed-${theme}`);
+  if (!check(spark && keeper && stuck && linked && mine && listed, T("six models are installed: four downloaded, two imported"))) return;
   check(spark.source?.kind === "link" && mine.source?.kind === "import", T(`the catalog records where each came from (${spark.source?.kind}, ${mine.source?.kind})`));
 
   // Files nobody asked to touch: beside the downloads, in the staging
@@ -268,7 +292,7 @@ async function scenario({ app, page, host, at, theme, fixtures }) {
   ];
   for (const path of sentinels) await writeFile(path, `sentinel ${path}\n`);
   const fingerprints = new Map();
-  for (const path of [...sentinels, keeper.path, minePath]) fingerprints.set(path, await sha(path));
+  for (const path of [...sentinels, keeper.path, listedPath]) fingerprints.set(path, await sha(path));
   const before = new Set((await models()).map((model) => model.id));
 
   await page.getByRole("button", { name: "Refresh the model list" }).click();
@@ -285,9 +309,10 @@ async function scenario({ app, page, host, at, theme, fixtures }) {
     await trigger(alias).click();
     await menu.waitFor({ timeout: TIMEOUT });
   }
-  async function openDialog(alias) {
+  /** Open the dialog for `alias`: "Delete model…" or "Remove from list…". */
+  async function openDialog(alias, item = "Delete model…") {
     await openMenu(alias);
-    await menu.getByRole("menuitem", { name: "Delete model" }).click();
+    await menu.getByRole("menuitem", { name: item, exact: true }).click();
     await dialog.waitFor({ timeout: TIMEOUT });
   }
   const insideWindow = (locator) =>
@@ -297,6 +322,21 @@ async function scenario({ app, page, host, at, theme, fixtures }) {
         ? true
         : `box ${Math.round(r.left)},${Math.round(r.top)}–${Math.round(r.right)},${Math.round(r.bottom)} in ${window.innerWidth}×${window.innerHeight}`;
     });
+  /** Both of the dialog's buttons are wholly inside the window, as a person sees them. */
+  async function buttonsOnScreen(where, confirm) {
+    for (const name of ["Cancel", confirm]) {
+      const button = dialog.getByRole("button", { name, exact: true });
+      check(await waitFor(T(`${where}: “${name}” is inside the window`), () => insideWindow(button)), T(`${where}: the “${name}” button is fully on screen`));
+    }
+  }
+  /** The destructive button's text reads on its own fill. */
+  async function confirmReads(where, confirm) {
+    const look = await dialog
+      .getByRole("button", { name: confirm, exact: true })
+      .evaluate((el) => ({ fill: getComputedStyle(el).backgroundColor, text: getComputedStyle(el).color }));
+    const ratio = contrast(look.text, look.fill);
+    check(alphaOf(look.fill) === 1 && ratio >= 4.5, T(`${where}: “${confirm}” is a solid button whose text reads at ${ratio.toFixed(2)}:1 (${look.text} on ${look.fill})`));
+  }
 
   // --- 1. the menu ------------------------------------------------------------
   check((await trigger("Spark").getAttribute("aria-haspopup")) === "menu", T("the ⋮ button is named “Actions for Spark” and announces a menu"));
@@ -304,7 +344,9 @@ async function scenario({ app, page, host, at, theme, fixtures }) {
   await openMenu("Spark");
   check((await trigger("Spark").getAttribute("aria-expanded")) === "true", T("the ⋮ button says the menu is open"));
   const items = await menu.getByRole("menuitem").allInnerTexts();
-  check(JSON.stringify(items.map((s) => s.trim())) === JSON.stringify(["Model settings", "Delete model"]), T(`the menu offers Model settings and Delete model (${items.join(", ")})`));
+  check(JSON.stringify(items.map((s) => s.trim())) === JSON.stringify(ITEMS), T(`the menu offers ${ITEMS.join(", ")} (${items.join(", ")})`));
+  const dangerous = await menu.locator(".row-menu__item--danger").allInnerTexts();
+  check(JSON.stringify(dangerous.map((s) => s.trim())) === JSON.stringify(["Delete model…"]), T(`only “Delete model…” is drawn as destructive (${dangerous.join(", ")})`));
   const look = await menu.evaluate((el) => {
     const surface = getComputedStyle(el).backgroundColor;
     return {
@@ -331,11 +373,13 @@ async function scenario({ app, page, host, at, theme, fixtures }) {
   await menu.waitFor({ timeout: TIMEOUT });
   check(await waitFor(T("Enter opens on the first item"), async () => (await focused()) === "Model settings" || await focused()), T("Enter opens the menu with focus on Model settings"));
   await page.keyboard.press("ArrowDown");
-  check((await focused()) === "Delete model", T("ArrowDown moves to Delete model"));
+  check((await focused()) === "Remove from list…", T("ArrowDown moves to Remove from list…"));
+  await page.keyboard.press("ArrowDown");
+  check((await focused()) === "Delete model…", T("ArrowDown moves to Delete model…"));
   await page.keyboard.press("ArrowDown");
   check((await focused()) === "Model settings", T("ArrowDown wraps to the first item"));
   await page.keyboard.press("End");
-  check((await focused()) === "Delete model", T("End moves to the last item"));
+  check((await focused()) === "Delete model…", T("End moves to the last item"));
   await page.keyboard.press("Home");
   check((await focused()) === "Model settings", T("Home moves to the first item"));
   await page.keyboard.press("Tab");
@@ -343,7 +387,7 @@ async function scenario({ app, page, host, at, theme, fixtures }) {
   check((await focused()) === "Actions for Spark", T("Tab closes the menu and gives focus back to its button"));
   await page.keyboard.press("ArrowUp");
   await menu.waitFor({ timeout: TIMEOUT });
-  check(await waitFor(T("ArrowUp opens on the last item"), async () => (await focused()) === "Delete model" || await focused()), T("ArrowUp opens the menu with focus on Delete model"));
+  check(await waitFor(T("ArrowUp opens on the last item"), async () => (await focused()) === "Delete model…" || await focused()), T("ArrowUp opens the menu with focus on Delete model…"));
   await page.keyboard.press("Escape");
   await menu.waitFor({ state: "detached", timeout: TIMEOUT });
   await trigger("Spark").focus();
@@ -391,14 +435,18 @@ async function scenario({ app, page, host, at, theme, fixtures }) {
   const title = (await dialog.getByRole("heading").innerText()).trim();
   check(title === "Delete “Spark”?", T(`the dialog names the model (“${title}”)`));
   const text = (await dialog.innerText()).replace(/\s+/g, " ");
-  check(/permanently deleted from this computer/.test(text), T("the dialog says the downloaded file will be deleted"));
+  check(/permanently deleted from disk/.test(text), T("the dialog says the model file will be permanently deleted from disk"));
   check(text.includes(spark.path), T("the dialog shows the file's path"));
+  check((await dialog.locator(".dialog__path").innerText()).trim() === spark.path, T("the path is on its own line"));
+  check((await dialog.locator(".dialog__warning").count()) === 0, T("a downloaded model carries no imported-original warning"));
   check((await dialog.getByRole("button", { name: "Delete model and file" }).isEnabled()), T("the confirm button reads “Delete model and file” and is usable"));
   check((await focused()) === "Cancel", T("focus starts on Cancel"));
   const dialogLook = await dialog.evaluate((el) => ({ surface: getComputedStyle(el).backgroundColor, text: getComputedStyle(el).color }));
   check(alphaOf(dialogLook.surface) === 1, T(`the dialog's surface is opaque (${dialogLook.surface})`));
   check(contrast(dialogLook.text, dialogLook.surface) >= 4.5, T(`dialog text reads at ${contrast(dialogLook.text, dialogLook.surface).toFixed(2)}:1`));
   check(await waitFor(T("the dialog is inside the window"), () => insideWindow(dialog)), T("the dialog is fully on screen at 1440×900"));
+  await confirmReads("1440×900", "Delete model and file");
+  await buttonsOnScreen("downloaded, 1440×900", "Delete model and file");
   await page.keyboard.press("Tab");
   check((await focused()) === "Delete model and file", T("Tab moves to the confirm button"));
   await page.keyboard.press("Tab");
@@ -421,10 +469,10 @@ async function scenario({ app, page, host, at, theme, fixtures }) {
   await openMenu("Spark");
   check(await waitFor(T("the menu is inside the window at 960×640"), () => insideWindow(menu)), T("the menu is fully on screen at 960×640"));
   await shoot("menu-960x640");
-  await menu.getByRole("menuitem", { name: "Delete model" }).click();
+  await menu.getByRole("menuitem", { name: "Delete model…", exact: true }).click();
   await dialog.waitFor({ timeout: TIMEOUT });
   check(await waitFor(T("the dialog is inside the window at 960×640"), () => insideWindow(dialog)), T("the dialog is fully on screen at 960×640"));
-  check(await waitFor(T("its buttons are on screen"), () => insideWindow(dialog.getByRole("button", { name: "Delete model and file" }))), T("the confirm button is on screen at 960×640"));
+  await buttonsOnScreen("downloaded, 960×640", "Delete model and file");
   await shoot("dialog-960x640");
   await page.keyboard.press("Escape");
   await dialog.waitFor({ state: "detached", timeout: TIMEOUT });
@@ -480,7 +528,7 @@ async function scenario({ app, page, host, at, theme, fixtures }) {
     await chmod(modelsDir, 0o555);
     try {
       await openDialog("Stuck");
-      await dialog.getByRole("button", { name: "Delete model and file" }).click();
+      await dialog.getByRole("button", { name: "Delete model and file", exact: true }).click();
       const alert = dialog.getByRole("alert");
       await alert.waitFor({ timeout: TIMEOUT });
       const said = (await alert.innerText()).replace(/\s+/g, " ");
@@ -501,22 +549,81 @@ async function scenario({ app, page, host, at, theme, fixtures }) {
     check(!(await byAlias("Stuck")) && !(await exists(stuck.path)), T("a retry after the fix removes the model and its file"));
   }
 
-  // --- 8. an imported model -----------------------------------------------------
+  // --- 8. deleting an imported model: the user's own original -----------------------
   await openDialog("Mine");
   const importedTitle = (await dialog.getByRole("heading").innerText()).trim();
-  check(importedTitle === "Remove “Mine”?", T(`an imported model is removed, not deleted (“${importedTitle}”)`));
+  check(importedTitle === "Delete “Mine”?", T(`the dialog names the imported model (“${importedTitle}”)`));
+  const warning = dialog.locator(".dialog__warning");
+  check((await warning.count()) === 1 && (await warning.isVisible()), T("the dialog leads with a separate warning about the original file"));
+  const warned = (await warning.innerText().catch(() => "")).replace(/\s+/g, " ");
+  check(
+    /Your original file will be deleted\./.test(warned) && /your own original file/.test(warned) && /did not make a copy/.test(warned) && /from disk/.test(warned),
+    T(`the warning says it is the user's own original, never copied, and will be deleted from disk (“${warned.slice(0, 160)}…”)`),
+  );
   const importedText = (await dialog.innerText()).replace(/\s+/g, " ");
-  check(/original file is kept where it is/.test(importedText) && /Original file \(kept\)/i.test(importedText), T("the dialog says the original file is kept, and where"));
-  check(importedText.includes(minePath), T("the dialog shows the original file's path"));
-  check((await dialog.getByRole("checkbox").count()) === 0 && (await dialog.getByRole("button", { name: /delete/i }).count()) === 0, T("nothing in the dialog offers to delete the user's file"));
+  check(/permanently deleted from disk/.test(importedText), T("the dialog says the file will be permanently deleted from disk"));
+  check((await dialog.locator(".dialog__path").innerText()).trim() === mine.path, T("the dialog shows the original file's path on its own line"));
+  check((await focused()) === "Cancel", T("focus starts on Cancel"));
+  await confirmReads("imported, 1440×900", "Delete model and original file");
+  await buttonsOnScreen("imported, 1440×900", "Delete model and original file");
   await shoot("dialog-imported");
-  await dialog.getByRole("button", { name: "Remove model" }).click();
+  // The same dialog at the smallest window: everything on screen, buttons whole.
+  await resizeMain(app, 960, 640);
+  await waitFor(T("the window shrinks to its minimum"), async () => (await page.evaluate(() => window.innerWidth)) <= 960 || "still wide");
+  check(await waitFor(T("the imported dialog is inside the window at 960×640"), () => insideWindow(dialog)), T("the imported dialog is fully on screen at 960×640"));
+  await buttonsOnScreen("imported, 960×640", "Delete model and original file");
+  await shoot("dialog-imported-960x640");
+  await resizeMain(app, 1440, 900);
+  await waitFor(T("the window grows back"), async () => (await page.evaluate(() => window.innerWidth)) > 960 || "still small");
+  await dialog.getByRole("button", { name: "Delete model and original file", exact: true }).click();
   await dialog.waitFor({ state: "detached", timeout: TIMEOUT });
   const keptNotice = page.locator(".removed-notice");
   await keptNotice.waitFor({ timeout: TIMEOUT });
-  check((await keptNotice.innerText()).includes(`Its file was kept at ${minePath}`), T("the panel says the file was kept, and where"));
+  const deletedSaid = await keptNotice.innerText();
+  check(deletedSaid.includes(`Deleted “Mine” and your original file at ${mine.path}.`), T(`the panel says the original file was deleted (“${deletedSaid.trim()}”)`));
   check(!(await byAlias("Mine")), T("the imported model is gone from the catalog"));
-  check((await sha(minePath)) === fingerprints.get(minePath), T("the imported file is untouched, byte for byte"));
+  check(!(await exists(minePath)), T("the original file in IMPORT_ROOT is deleted"));
+  check(await exists(join(importDir, `neighbour-${theme}.gguf`)), T("the file beside it is still there"));
+  check((await sha(listedPath)) === fingerprints.get(listedPath), T("another imported file beside it is untouched"));
+
+  // --- 8b. Remove from list: the file stays -------------------------------------------
+  const listedAlias = `Listed-${theme}`;
+  await openDialog(listedAlias, "Remove from list…");
+  const listTitle = (await dialog.getByRole("heading").innerText()).trim();
+  check(listTitle === `Remove “${listedAlias}” from the list?`, T(`the list-only dialog says what it does (“${listTitle}”)`));
+  const listText = (await dialog.innerText()).replace(/\s+/g, " ");
+  check(/stays where it is/.test(listText) && /Nothing is deleted from disk/.test(listText), T("the dialog says the file stays and nothing is deleted from disk"));
+  check((await dialog.locator(".dialog__path").innerText()).trim() === listed.path, T("the dialog shows where the file stays"));
+  check((await warning.count()) === 0, T("the list-only dialog carries no deletion warning"));
+  check((await dialog.getByRole("button", { name: /delete/i }).count()) === 0, T("nothing in the list-only dialog offers to delete a file"));
+  await buttonsOnScreen("list-only, 1440×900", "Remove from list");
+  await shoot("dialog-list-only");
+  await dialog.getByRole("button", { name: "Remove from list", exact: true }).click();
+  await dialog.waitFor({ state: "detached", timeout: TIMEOUT });
+  await waitFor(T("the panel says the file was kept"), async () => (await keptNotice.innerText().catch(() => "")).includes(`Its file was kept at ${listed.path}; nothing was deleted from disk.`) || (await keptNotice.innerText().catch(() => "")));
+  check(!(await byAlias(listedAlias)), T("the list-only model is gone from the catalog"));
+  check((await sha(listedPath)) === fingerprints.get(listedPath), T("its file is untouched, byte for byte"));
+
+  // --- 8c. a symbolic link substituted at a model's path --------------------------------
+  // Same bytes, same size, so the only thing wrong is that the path is now a
+  // link. Deleting it would remove the link and report a deletion while the
+  // bytes stayed where it points; the Gateway refuses, and nothing changes.
+  const linkTarget = join(modelsDir, `linked-target-${theme}.bin`);
+  await rename(linked.path, linkTarget);
+  await symlink(linkTarget, linked.path);
+  fingerprints.set(linkTarget, await sha(linkTarget));
+  await openDialog(`Linked-${theme}`);
+  await dialog.getByRole("button", { name: "Delete model and file", exact: true }).click();
+  const linkAlert = dialog.getByRole("alert");
+  await linkAlert.waitFor({ timeout: TIMEOUT });
+  const linkSaid = (await linkAlert.innerText()).replace(/\s+/g, " ");
+  check(/Nothing was removed\./.test(linkSaid) && /symbolic link/.test(linkSaid), T(`the dialog shows why the link was refused (“${linkSaid.slice(0, 160)}…”)`));
+  await shoot("dialog-symlink");
+  check(await isLink(linked.path), T("the link is still there"));
+  check((await sha(linkTarget)) === fingerprints.get(linkTarget), T("the link's target is intact, byte for byte"));
+  check((await byAlias(`Linked-${theme}`))?.id === linked.id, T("the model is still in the catalog"));
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await dialog.waitFor({ state: "detached", timeout: TIMEOUT });
 
   // --- 9. a downloaded model ------------------------------------------------------
   await openDialog("Spark");
@@ -547,7 +654,7 @@ async function scenario({ app, page, host, at, theme, fixtures }) {
   check(await exists(importDir), T("the imported file's directory is still there"));
   const after = new Set((await models()).map((model) => model.id));
   const gone = [...before].filter((id) => !after.has(id)).sort();
-  const want = [spark.id, mine.id, ...(process.getuid?.() === 0 ? [] : [stuck.id])].sort();
+  const want = [spark.id, mine.id, listed.id, ...(process.getuid?.() === 0 ? [] : [stuck.id])].sort();
   check(JSON.stringify(gone) === JSON.stringify(want), T(`exactly the removed models left the catalog (${gone.join(", ")})`));
   if (process.getuid?.() === 0) {
     // Leave the next pass a free "Stuck" alias.
