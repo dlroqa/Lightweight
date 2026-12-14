@@ -245,6 +245,8 @@ async function main() {
     await themed.close();
   }
 
+  await renderKeySetup(browser, failures);
+
   await browser.close();
 
   console.log(`\nScreenshots written to ${OUT_DIR}/`);
@@ -254,6 +256,124 @@ async function main() {
     process.exit(1);
   }
   console.log("All render checks passed.");
+}
+
+/**
+ * The API keys setup flow on a fresh installation, through the panel's own UI.
+ *
+ * Runs last, against the same fresh gateway the screens above rendered: there
+ * are no keys yet, so the card shows the first-run chooser that explains the
+ * two kinds. Then, in each theme: an inference-only key and an administrative
+ * key are created with the form (screenshots of the scope choice and of the
+ * shown-once panel), a key in the v0.9.0 format (no scope) is written beside
+ * them, and the list is captured with its inference, admin and legacy badges.
+ *
+ * The gateway is loopback-only and started without keys, so the keys created
+ * here are never enforced by it before a restart; they are revoked at the end
+ * all the same, so nothing after this sees them.
+ */
+async function renderKeySetup(browser, failures) {
+  const fail = (message) => {
+    failures.push(message);
+    console.error(`  [FAIL] ${message}`);
+  };
+  const { readFile, writeFile, readdir } = await import("node:fs/promises");
+  const { join } = await import("node:path");
+  const home = process.env.HERMES_GATEWAY_HOME;
+  const created = [];
+
+  async function findKeysFile(dir, depth = 0) {
+    if (!dir || depth > 4) return null;
+    for (const entry of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
+      const path = join(dir, entry.name);
+      if (entry.isFile() && entry.name === "api-keys.json") return path;
+      if (entry.isDirectory()) {
+        const found = await findKeysFile(path, depth + 1);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+
+  const contexts = {};
+  for (const theme of ["light", "dark"]) {
+    contexts[theme] = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: theme, deviceScaleFactor: 1 });
+  }
+  const card = (page) => page.locator(".card", { has: page.locator(".card__title", { hasText: "API keys" }) });
+  async function open(theme) {
+    const page = await contexts[theme].newPage();
+    await page.goto(`${BASE}/#/access`, { waitUntil: "domcontentloaded" });
+    await card(page).waitFor({ timeout: SETTLE_MS });
+    await card(page).scrollIntoViewIfNeeded();
+    await page.waitForTimeout(250);
+    return page;
+  }
+
+  try {
+    // 1. A fresh installation: no keys, both kinds explained.
+    for (const theme of ["light", "dark"]) {
+      const page = await open(theme);
+      const text = await card(page).innerText();
+      for (const words of ["Create an inference key", "Create an administrative key", "Inference only", "Administrative"]) {
+        if (!text.includes(words)) fail(`keys (${theme}): the first-run card does not offer “${words}”`);
+      }
+      await card(page).screenshot({ path: `${OUT_DIR}/keys-first-run-${theme}.png` });
+      await page.close();
+    }
+
+    // 2. Create one key of each kind through the form, in each theme.
+    for (const theme of ["light", "dark"]) {
+      for (const scope of ["inference", "admin"]) {
+        const page = await open(theme);
+        await card(page).locator(`input[name="key-scope"][value="${scope}"]`).check();
+        await card(page).getByPlaceholder("e.g. research-agent").fill(`${scope}-${theme}`);
+        await card(page).screenshot({ path: `${OUT_DIR}/keys-create-${scope}-${theme}.png` });
+        const response = page.waitForResponse((r) => r.url().endsWith("/api/v1/gateway/keys") && r.request().method() === "POST");
+        await card(page)
+          .getByRole("button", { name: scope === "admin" ? "Create administrative key" : "Create inference-only key" })
+          .click();
+        const body = await (await response).json().catch(() => ({}));
+        if (body.id) created.push(body.id);
+        if (body.scope !== scope) fail(`keys (${theme}): a key created as ${scope} came back as ${body.scope}`);
+        await card(page).getByText(body.key ?? "sk-lw-", { exact: false }).first().waitFor({ timeout: SETTLE_MS });
+        await card(page).screenshot({ path: `${OUT_DIR}/keys-created-${scope}-${theme}.png` });
+        await page.close();
+      }
+    }
+
+    // 3. A key from v0.9.0 (no scope), as an upgraded installation has.
+    const keysFile = await findKeysFile(home);
+    if (!keysFile) {
+      fail("keys: api-keys.json was not found under HERMES_GATEWAY_HOME");
+    } else {
+      const file = JSON.parse(await readFile(keysFile, "utf8"));
+      file.keys.push({
+        id: "0123456789abcdef",
+        name: "harness-from-v0.9.0",
+        prefix: "sk-lw-0a1b2c3d",
+        hash: "0".repeat(64),
+        created_at: 1700000000,
+        limit: { per_minute: null, per_day: null },
+      });
+      created.push("0123456789abcdef");
+      await writeFile(keysFile, JSON.stringify(file, null, 2) + "\n");
+    }
+    for (const theme of ["light", "dark"]) {
+      const page = await open(theme);
+      const text = await card(page).innerText();
+      if (!/created before permissions/i.test(text)) fail(`keys (${theme}): the legacy key is not flagged`);
+      await card(page).screenshot({ path: `${OUT_DIR}/keys-list-${theme}.png` });
+      await page.close();
+    }
+    console.log(`  [${failures.some((f) => f.startsWith("keys")) ? "FAIL" : "ok"}] API key setup flow (light, dark)`);
+  } catch (err) {
+    fail(`keys: ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    for (const id of created) {
+      await fetch(`${BASE}/api/v1/gateway/keys/${id}`, { method: "DELETE" }).catch(() => {});
+    }
+    for (const context of Object.values(contexts)) await context.close();
+  }
 }
 
 main().catch((err) => {
