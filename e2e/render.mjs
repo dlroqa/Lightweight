@@ -297,7 +297,7 @@ async function renderKeySetup(browser, failures) {
 
   const contexts = {};
   for (const theme of ["light", "dark"]) {
-    contexts[theme] = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: theme, deviceScaleFactor: 1 });
+    contexts[theme] = await browser.newContext({ viewport: { width: 1440, height: 2200 }, colorScheme: theme, deviceScaleFactor: 1 });
   }
   const card = (page) => page.locator(".card", { has: page.locator(".card__title", { hasText: "API keys" }) });
   async function open(theme) {
