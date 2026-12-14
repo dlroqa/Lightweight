@@ -172,6 +172,21 @@ pub fn inspect(store: &CatalogStore, model: &InstalledModel) -> Result<FileState
     if !kind.is_file() {
         return Err(not_regular(model, "not a regular file"));
     }
+    // A file the user marked read-only is one they protected, and the delete
+    // itself would not stop: on Unix the file's own mode never prevents an
+    // unlink, and on Windows the standard library has cleared the read-only
+    // attribute to delete since Rust 1.86. So the refusal is made here, the
+    // same on every platform, before anything changes. Lightweight never
+    // makes a file it downloads read-only, so only a user's choice lands here.
+    if metadata.permissions().readonly() {
+        return Err(CatalogError::ModelFileNotDeleted {
+            id: model.id.clone(),
+            path: path.clone(),
+            reason: "the file is read-only; clear its read-only flag first if you mean to \
+                     delete it"
+                .to_owned(),
+        });
+    }
     if metadata.len() != model.bytes {
         return Err(CatalogError::ModelFileChanged {
             id: model.id.clone(),
@@ -448,6 +463,36 @@ mod tests {
         assert!(temp.0.is_dir(), "the directory was touched");
         assert!(store.get("m").is_none());
         assert!(on_disk(&store).is_empty());
+    }
+
+    #[test]
+    fn a_read_only_file_is_refused_on_every_platform_and_nothing_changes() {
+        // The user protected it. The delete call alone would not honour that
+        // (Unix ignores the file's mode; Windows std clears the attribute), so
+        // the refusal must come from the check, before anything changes.
+        let temp = TempDir::new("read-only");
+        let (mut store, file) = catalog_with(&temp.0, "m", false);
+        let mut permissions = std::fs::metadata(&file).expect("meta").permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&file, permissions).expect("read-only");
+
+        let err = remove(&mut store, "m", DELETE_CONFIRMED, None).expect_err("refused");
+        assert_eq!(err.code(), "model_file_not_deleted");
+        assert!(err.to_string().contains("read-only"), "{err}");
+        assert!(file.is_file(), "a read-only file was deleted");
+        assert_eq!(on_disk(&store), vec!["m".to_owned()]);
+
+        // A catalog-only removal never looks at the file, read-only or not.
+        let removal = remove(&mut store, "m", KEEP, None).expect("remove");
+        assert_eq!(removal.file, RemovedFile::Kept);
+        assert!(file.is_file());
+
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            let mut permissions = std::fs::metadata(&file).expect("meta").permissions();
+            permissions.set_readonly(false);
+            let _ = std::fs::set_permissions(&file, permissions);
+        }
     }
 
     #[test]

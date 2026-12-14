@@ -101,7 +101,7 @@ Every error has the usual envelope (`error.code`, `error.message`,
 | `model_file_changed` | 400 | The file's size is not the size recorded: whatever is there is not the file the user saw. | No |
 | `model_file_shared` | 400 | Another catalog entry names the same file (by path, or once both are resolved). | No |
 | `model_file_unreachable` | 400 | Neither the file nor its directory is there — most likely a drive that is not connected — so "already deleted" would be a guess. | No |
-| `model_file_not_deleted` | 500 | The operating system refused the delete: permissions, read-only media, a file held open (Windows). | No |
+| `model_file_not_deleted` | 500 | The file is marked read-only (refused before anything changes, on every platform), or the operating system refused the delete: permissions, read-only media, a file held open (Windows). | No |
 | `io_error` | 500 | The catalog could not be saved, on a removal that deleted nothing (list-only, or the file already missing). The entry is kept. | No |
 | `model_file_deleted_catalog_not_saved` | 500 | **Partial.** The file was deleted, then the catalog could not be saved. The entry is kept, now shown as missing. Removing it again finishes the job. | **Yes — the file is gone** |
 | `missing_api_key` / `invalid_api_key` / `insufficient_scope` | 401 / 403 | No key, a wrong key, or a non-administrative key. | No |
@@ -146,6 +146,11 @@ which no retry could find again.
 The checks and the delete are not one atomic step either. Between the check
 that the path is a regular file and the delete, another program could put a
 link there; the delete then removes the link itself, never what it points at.
+A program that replaced one of the *directories* on the path with a link in
+that same instant could redirect the delete to a file of the same name
+elsewhere; closing that gap fully needs directory-handle deletes, which not
+every supported platform offers. Both need another program racing the
+removal at the exact moment, inside a folder it can already write to.
 The Gateway holds its single model-operation lock for the whole removal, so no
 download, import or load of Lightweight's own can interleave.
 
@@ -155,10 +160,12 @@ download, import or load of Lightweight's own can interleave.
   inference engine) usually cannot be deleted: Windows reports a sharing
   violation. The removal fails with `model_file_not_deleted` and nothing
   changes; close the other program and try again.
-- Lightweight never clears a file's **read-only attribute** — that would be
-  changing a file the user protected. Whether Windows then refuses the delete
-  depends on the Windows version and the runtime's delete call; when it
-  refuses, the removal fails with `model_file_not_deleted` and nothing changes.
-  Clear the attribute yourself if you do mean to delete the file.
+- A file marked **read-only** is never deleted, and Lightweight never clears
+  the attribute — that would be undoing a protection the user chose. The
+  delete call alone would not honour it (Rust's standard library has deleted
+  read-only files on Windows since 1.86, and on Unix a file's own mode never
+  stops an unlink), so the removal checks for it first and fails with
+  `model_file_not_deleted` before anything changes. This is the same on every
+  platform. Clear the attribute yourself if you do mean to delete the file.
 - Symbolic links and junctions at a model's path are refused
   (`model_file_not_regular`), as on other platforms.
