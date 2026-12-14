@@ -62,6 +62,52 @@ async fn serve(app: axum::Router) -> (String, CancellationToken) {
     (base, stop)
 }
 
+/// A TCP listener that reports a fixed remote peer for every connection.
+struct PeerAs {
+    inner: tokio::net::TcpListener,
+    peer: std::net::SocketAddr,
+}
+
+impl axum::serve::Listener for PeerAs {
+    type Io = tokio::net::TcpStream;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            if let Ok((stream, _)) = self.inner.accept().await {
+                return (stream, self.peer);
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
+/// Serve `app` so that every caller looks like another machine (an RFC 5737
+/// documentation address), as a Router's real nodes see it.
+async fn serve_as_remote(app: axum::Router) -> (String, CancellationToken) {
+    use axum::serve::ListenerExt as _;
+    let inner = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind");
+    let base = format!("http://{}", inner.local_addr().expect("addr"));
+    let listener = PeerAs {
+        inner,
+        peer: std::net::SocketAddr::new(std::net::Ipv4Addr::new(192, 0, 2, 50).into(), 40000),
+    }
+    .tap_io(|_| {});
+    let stop = CancellationToken::new();
+    let stopping = stop.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, lightweight_gateway::service(app))
+            .with_graceful_shutdown(async move { stopping.cancelled().await })
+            .await;
+    });
+    (base, stop)
+}
+
 async fn poll<T>(what: &str, seconds: u64, mut check: impl AsyncFnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + Duration::from_secs(seconds);
     while Instant::now() < deadline {
@@ -82,7 +128,14 @@ const FIXTURE: &str = "placement-fixture-q4_k_m.gguf";
 struct RealNode {
     _dir: TempDir,
     base: String,
+    /// The address a Router on another machine would use. For a keyed node
+    /// this is a second listener that reports a remote peer, because the node
+    /// rightly treats a loopback caller as this machine, which needs no key on
+    /// `/api/v1`; a Router talking to it over loopback would never be refused.
+    /// For an open node it is `base`.
+    remote: String,
     _stop: CancellationToken,
+    _stop_remote: Option<CancellationToken>,
     /// The model's catalog id.
     model: String,
 }
@@ -156,7 +209,14 @@ impl RealNode {
                 Bytes::from_mib(available_mib),
             ))),
         );
-        let (base, stop) = serve(lightweight_gateway::app(state)).await;
+        let keyed = state.config.auth.is_enabled();
+        let (base, stop) = serve(lightweight_gateway::app(Arc::clone(&state))).await;
+        let (remote, stop_remote) = if keyed {
+            let (remote, stop) = serve_as_remote(lightweight_gateway::app(state)).await;
+            (remote, Some(stop))
+        } else {
+            (base.clone(), None)
+        };
         let named = client()
             .patch(format!("{base}/api/v1/models/{model}"))
             .json(&json!({"alias": ALIAS}))
@@ -167,7 +227,9 @@ impl RealNode {
         Self {
             _dir: dir,
             base,
+            remote,
             _stop: stop,
+            _stop_remote: stop_remote,
             model,
         }
     }
@@ -632,7 +694,7 @@ async fn an_inference_node_key_routes_and_only_an_administrative_node_key_places
 
     let mut config = coder(
         "priority",
-        &[("a", &a.base, ALIAS), ("b", &b.base, ALIAS)],
+        &[("a", &a.remote, ALIAS), ("b", &b.remote, ALIAS)],
         Some(json!({"min_ready": 1, "warm_standby": 1, "allowed_nodes": ["a", "b"]})),
     );
     config["nodes"][0]["api_key_env"] = json!("NODE_A_KEY");
