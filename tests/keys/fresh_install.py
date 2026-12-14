@@ -10,7 +10,9 @@ What an operator does on a new machine, in order, against the real binary:
    (SmolLM2-135M, pinned by digest in the product's own catalog) and loads it
    (which also fetches the pinned engine).
 5. As the inference client, from the network, with the real OpenAI SDK: lists
-   models and gets a chat completion.
+   models, gets a chat completion (plain and streamed) and a legacy completion;
+   the SDK raises AuthenticationError for invalid and revoked keys, and a scope
+   refusal is OpenAI's `permission_error` shape.
 6. As the inference client: every model-management route is refused with 403
    `insufficient_scope` - download, import, load, unload, rename, delete (with
    every deletion flag set), key creation, storage and bind settings, jobs,
@@ -124,8 +126,42 @@ def main() -> None:
             )
             check(bool(reply.choices) and reply.choices[0].message is not None,
                   "inference key: a chat completion is answered")
+            # Streamed, as most chat front ends ask for it.
+            chunks = list(client.chat.completions.create(
+                model=names[0] if names else PINNED,
+                messages=[{"role": "user", "content": "Say hello."}],
+                max_tokens=8,
+                stream=True,
+            ))
+            finished = any(c.choices and c.choices[0].finish_reason for c in chunks)
+            check(len(chunks) > 0 and finished,
+                  f"inference key: a streamed chat completion is answered ({len(chunks)} chunks)")
+            # The legacy completions endpoint, which older OpenAI-compatible tools use.
+            legacy = client.completions.create(model=names[0] if names else PINNED, prompt="Hello", max_tokens=4)
+            check(bool(legacy.choices), "inference key: a legacy completion is answered")
         except Exception as err:  # the check is the point; the type is not
             check(False, f"inference key: OpenAI SDK request failed: {err!r}")
+
+        # How the SDK surfaces a refusal: an invalid key is an AuthenticationError
+        # (401), which clients turn into "check your key".
+        try:
+            import openai
+
+            try:
+                OpenAI(base_url=remote("/v1"), api_key="sk-lw-not-a-key").models.list()
+                check(False, "SDK with an invalid key: no error raised")
+            except openai.AuthenticationError:
+                check(True, "SDK with an invalid key: AuthenticationError (401)")
+        except Exception as err:
+            check(False, f"SDK with an invalid key: unexpected {err!r}")
+
+        # A scope refusal is a 403 in OpenAI's own error shape, so OpenAI clients
+        # report it as a permission problem rather than a bad key.
+        scoped = call("GET", remote("/api/v1/models"), key=I)
+        error = scoped.json().get("error") or {}
+        check(scoped.status == 403 and error.get("type") == "permission_error"
+              and error.get("code") == "insufficient_scope" and "admin" in error.get("message", "").lower(),
+              f"inference key on an admin route: 403 permission_error insufficient_scope ({scoped.status} {error})")
 
         # `/props`: what a llama.cpp-style client reads to size its prompts. The
         # context answers for everyone; the path on disk only for administration.
@@ -180,6 +216,21 @@ def main() -> None:
         revoked = call("DELETE", local(f"/api/v1/gateway/keys/{spare.get('id')}"))
         check(revoked.status == 200, "the spare key is revoked from this machine")
         check(call("GET", remote("/v1/models"), key=S).status == 401, "a revoked key is refused at once")
+        try:
+            import openai
+            from openai import OpenAI
+
+            try:
+                OpenAI(base_url=remote("/v1"), api_key=S).chat.completions.create(
+                    model=PINNED, messages=[{"role": "user", "content": "hi"}], max_tokens=2)
+                check(False, "SDK with a revoked key: no error raised")
+            except openai.AuthenticationError:
+                check(True, "SDK with a revoked key: AuthenticationError (401)")
+        except Exception as err:
+            check(False, f"SDK with a revoked key: unexpected {err!r}")
+        check(call("POST", remote("/v1/chat/completions"),
+                   body={"model": PINNED, "messages": [{"role": "user", "content": "hi"}]}).status == 401,
+              "no key: chat refused from the network")
         minted = call("POST", remote("/api/v1/gateway/keys"), key=A, body={"name": "x", "scope": "admin"})
         check(minted.status == 403 and minted.code == "local_only",
               f"admin key: minting keys from the network is refused ({minted.status} {minted.code})")

@@ -117,6 +117,25 @@ The federated Router uses each node's key for two things:
 
 Give a node an administrative key only when a route places models on it.
 
+What an operator sees with an inference-only node key on a placement route
+(verified end to end against real gateways in
+`crates/lightweight-router/tests/placement.rs`,
+`an_inference_node_key_routes_and_only_an_administrative_node_key_places`):
+
+- routing is unaffected: the node stays healthy and serves completions;
+- the node starts **no** load job: the refusal comes at the first control call;
+- `GET /api/router/v1/placement` shows the deployment's `last_result` as
+  `{"action": "load", "result": "failed", "reason": "load_rejected",
+  "code": "insufficient_scope"}`, and
+  `router_placement_actions_total{action="load",result="failed"}` counts it;
+- the attempt backs off (`placement.backoff_secs`) like any refused load.
+
+To fix it, widen the key on the node (`hermes key scope <id> admin`, effective
+at once) or give the router a separate administrative key; the next placement
+pass loads the model. A node key that is missing, invalid or revoked is a
+different failure: the node answers `401` to the health probe and is marked
+unhealthy, so it is taken out of routing altogether.
+
 ## Managing scopes
 
 | | CLI | Panel | Control API (this machine only) |

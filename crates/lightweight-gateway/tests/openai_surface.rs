@@ -1151,6 +1151,32 @@ async fn an_inference_key_is_told_the_context_and_only_an_admin_key_the_path() {
         chat.get("hermes").is_none(),
         "the engine's own props, path included, reached an inference-only key: {chat}"
     );
+    // The whole redacted shape, pinned: a field a client relies on cannot be
+    // dropped from it, and nothing new can leak into it, without this failing.
+    // llama.cpp-style consumers read `default_generation_settings.n_ctx` (the
+    // Hermes agent detects the endpoint by `default_generation_settings` in the
+    // body and reads only `n_ctx` and `model_alias`, which this gateway has never
+    // sent at any scope), `total_slots` and `build_info`.
+    let mut top: Vec<&str> = chat
+        .as_object()
+        .expect("an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    top.sort_unstable();
+    assert_eq!(
+        top,
+        ["build_info", "default_generation_settings", "total_slots"],
+        "{chat}"
+    );
+    assert!(
+        chat["default_generation_settings"]["params"]["n_predict"].is_i64(),
+        "{chat}"
+    );
+    assert!(
+        chat["default_generation_settings"]["params"]["stream"].is_boolean(),
+        "{chat}"
+    );
 
     let operator = props(admin).await;
     assert_eq!(operator["default_generation_settings"]["n_ctx"], N_CTX);
