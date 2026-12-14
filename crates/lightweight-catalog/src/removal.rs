@@ -196,12 +196,15 @@ fn sharing_record<'a>(
     model: &InstalledModel,
 ) -> Option<&'a InstalledModel> {
     let resolved = std::fs::canonicalize(&model.path).ok();
-    store.models().filter(|other| other.id != model.id).find(|other| {
-        other.path == model.path
-            || resolved
-                .as_ref()
-                .is_some_and(|mine| std::fs::canonicalize(&other.path).ok().as_ref() == Some(mine))
-    })
+    store
+        .models()
+        .filter(|other| other.id != model.id)
+        .find(|other| {
+            other.path == model.path
+                || resolved.as_ref().is_some_and(|mine| {
+                    std::fs::canonicalize(&other.path).ok().as_ref() == Some(mine)
+                })
+        })
 }
 
 fn not_regular(model: &InstalledModel, what: &'static str) -> CatalogError {
@@ -338,10 +341,8 @@ mod tests {
                 use std::os::unix::fs::PermissionsExt;
                 // A test that made something read-only must not stop the cleanup.
                 for entry in walk(&self.0) {
-                    let _ = std::fs::set_permissions(
-                        &entry,
-                        std::fs::Permissions::from_mode(0o755),
-                    );
+                    let _ =
+                        std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755));
                 }
             }
             let _ = std::fs::remove_dir_all(&self.0);
@@ -397,11 +398,7 @@ mod tests {
     }
 
     /// A catalog in `dir` holding one ten-byte model file.
-    fn catalog_with(
-        dir: &Path,
-        id: &str,
-        downloaded: bool,
-    ) -> (CatalogStore, PathBuf) {
+    fn catalog_with(dir: &Path, id: &str, downloaded: bool) -> (CatalogStore, PathBuf) {
         let file = dir.join(format!("{id}.gguf"));
         std::fs::write(&file, b"0123456789").expect("model file");
         let mut store = CatalogStore::open(dir.join("catalog.json")).expect("open");
@@ -634,8 +631,7 @@ mod tests {
             return;
         }
         let err = remove(&mut store, "m", DELETE, None).expect_err("refused");
-        std::fs::set_permissions(&models, std::fs::Permissions::from_mode(0o755))
-            .expect("restore");
+        std::fs::set_permissions(&models, std::fs::Permissions::from_mode(0o755)).expect("restore");
         assert_eq!(err.code(), "model_file_not_deleted");
         assert!(file.is_file());
         assert!(store.get("m").is_some());
@@ -657,18 +653,19 @@ mod tests {
         store.insert(record("m", &file, 10, true)).expect("insert");
         store.save().expect("save");
 
-        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o555))
-            .expect("read-only");
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o555)).expect("read-only");
         if !permissions_are_enforced(&data) {
             eprintln!("SKIPPED: this process is not bound by file permissions");
             return;
         }
         let err = remove(&mut store, "m", DELETE, None).expect_err("partial");
-        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755))
-            .expect("restore");
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).expect("restore");
         assert_eq!(err.code(), "model_file_deleted_catalog_not_saved");
         assert!(!file.exists(), "the file was deleted");
-        assert!(store.get("m").is_some(), "the record was dropped from memory");
+        assert!(
+            store.get("m").is_some(),
+            "the record was dropped from memory"
+        );
         assert_eq!(on_disk(&store), vec!["m".to_owned()]);
 
         // The retry finishes the job: the file is gone, its directory is there.
@@ -690,15 +687,13 @@ mod tests {
         store.insert(record("m", &file, 10, true)).expect("insert");
         store.save().expect("save");
 
-        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o555))
-            .expect("read-only");
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o555)).expect("read-only");
         if !permissions_are_enforced(&data) {
             eprintln!("SKIPPED: this process is not bound by file permissions");
             return;
         }
         let err = remove(&mut store, "m", KEEP, None).expect_err("refused");
-        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755))
-            .expect("restore");
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).expect("restore");
         assert_eq!(err.code(), "io_error");
         assert!(file.is_file());
         assert!(store.get("m").is_some());

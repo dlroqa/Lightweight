@@ -376,14 +376,17 @@ struct KeyView {
 
 impl KeyView {
     fn of(record: ApiKeyRecord, usage: crate::limits::UsageSnapshot) -> Self {
+        // Read before the fields are moved out of the record.
+        let scope = record.effective_scope();
+        let legacy = record.is_legacy();
         Self {
             id: record.id,
             name: record.name,
             prefix: record.prefix,
             created_at: record.created_at,
             limit: record.limit,
-            scope: record.effective_scope(),
-            legacy: record.is_legacy(),
+            scope,
+            legacy,
             total: usage.total,
             last_used: usage.last_used,
             in_last_minute: usage.in_last_minute,
