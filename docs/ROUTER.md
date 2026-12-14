@@ -321,8 +321,12 @@ with `401`, which marks the node unhealthy and removes it from routing.
 A node on the **same machine** as the Router, reached over `127.0.0.1`, sees
 the Router as a program on that machine (see
 [REMOTE_ACCESS.md](REMOTE_ACCESS.md)): its `/api/v1` control surface needs no
-key at all, so the node key's scope does not limit placement there. Start
-such a node with `--no-local-trust` and an API key if its scope must apply.
+key at all, so the node key's scope does not limit placement there. To make
+the scope apply, point the Router at the node's network address
+(`hermes serve --host 127.0.0.1 --host <address>`, node `url`
+`http://<address>:<port>`), or start the node with `--no-local-trust` and an
+API key. Both configurations are tested end to end; see
+[REMOTE_ACCESS.md](REMOTE_ACCESS.md#a-router-on-the-same-machine-as-its-node).
 
 Request headers are forwarded by name only. Upstream, a request carries
 `Content-Type`, `Accept`, `X-Request-Id`, and the node's own `Authorization`.

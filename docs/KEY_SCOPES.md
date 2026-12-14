@@ -117,6 +117,13 @@ The federated Router uses each node's key for two things:
 
 Give a node an administrative key only when a route places models on it.
 
+**A Router on the same machine as its node** is different. Over `127.0.0.1` or
+`localhost` the node treats it as this machine. `/api/v1` then needs no key, so
+placement succeeds whatever the node key's scope. To make the scope apply,
+point the Router at the node's network address, or run the node with
+`--no-local-trust`. Both are tested end to end; see
+[REMOTE_ACCESS.md](REMOTE_ACCESS.md#a-router-on-the-same-machine-as-its-node).
+
 What an operator sees with an inference-only node key on a placement route
 (verified end to end against real gateways in
 `crates/lightweight-router/tests/placement.rs`,

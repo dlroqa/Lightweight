@@ -21,6 +21,13 @@
 #   remote). If no tunnel can be established the job fails with "tunnel
 #   unavailable" rather than passing. See tests/keys/tunnel.py.
 #
+# same-machine router: a real `hermes router` placing the real pinned model on
+#   a real gateway on the same runner - over the network address (the node
+#   key's scope applies), over 127.0.0.1 (it does not: this machine needs no
+#   key on /api/v1), and under --no-local-trust (it applies again) - plus every
+#   supported and refused Host/Origin form on a keyless loopback gateway. See
+#   tests/keys/same_machine_router.py.
+#
 # Simulated vs real: "remote" in fresh-install and upgrade is the runner's own
 # network address (a real socket, a real non-loopback peer, no proxy); the
 # in-process Rust suites (crates/lightweight-gateway/tests/key_scopes.rs,
@@ -113,6 +120,34 @@ jobs:
       - name: Gateway log
         if: always()
         run: cat "$RUNNER_TEMP"/keys-upgrade/home/serve-*.log 2>/dev/null | tail -n 200 || true
+
+  same-machine-router:
+    name: same-machine router and host forms (linux-x64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned toolchain
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: key-scopes-e2e
+      - name: Build the CLI
+        run: cargo build --release -p lightweight-cli --bin hermes
+      - name: Router and node on one machine; --no-local-trust; Host and Origin forms
+        run: |
+          cd tests/keys
+          python3 same_machine_router.py "$GITHUB_WORKSPACE/target/release/hermes" "$RUNNER_TEMP/keys-router"
+      - name: Gateway and router logs
+        if: always()
+        run: |
+          for f in "$RUNNER_TEMP"/keys-router/home/serve-*.log "$RUNNER_TEMP"/keys-router/home/router-*.log; do
+            [ -f "$f" ] && { echo "== $f"; tail -n 120 "$f"; }
+          done
+          true
 
   real-tunnel:
     name: real Cloudflare tunnel (linux-x64)

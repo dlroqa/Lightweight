@@ -30,6 +30,12 @@ All notable changes to this project are documented in this file.
   under the model-operation lock, closing a window in which a load finishing
   at the same moment could have its file deleted under the engine.
 - The CLI talks to the local gateway without any configured HTTP proxy.
+- **Known boundary: a Router on the same machine as its node.** Over
+  `127.0.0.1` the node treats the Router as this machine, so placement works
+  whatever the node key's scope. To make the scope apply, point the Router at
+  the node's network address, or run the node with `--no-local-trust`. Both
+  are tested end to end. The desktop app inherits `HERMES_NO_LOCAL_TRUST` from
+  its environment; leave it unset there.
 
 See `docs/REMOTE_ACCESS.md`.
 
