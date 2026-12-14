@@ -12,6 +12,21 @@
 #   against the release's SHA256SUMS), then read by this build: what existing
 #   keys keep, how they are narrowed, and that v0.9.0 still reads the file. See
 #   tests/keys/upgrade.py.
+#
+# real tunnel: the only job here with a third-party service in the path. A real
+#   Cloudflare edge (an account-less `cloudflared tunnel --url` quick tunnel on
+#   *.trycloudflare.com, cloudflared pinned by version and SHA-256) fronts a
+#   real gateway on loopback: --behind-proxy with keys (supported), no flag and
+#   no key (refused: proxy_requires_key), and no flag with keys (treated as
+#   remote). If no tunnel can be established the job fails with "tunnel
+#   unavailable" rather than passing. See tests/keys/tunnel.py.
+#
+# Simulated vs real: "remote" in fresh-install and upgrade is the runner's own
+# network address (a real socket, a real non-loopback peer, no proxy); the
+# in-process Rust suites (crates/lightweight-gateway/tests/key_scopes.rs,
+# proxy_auth.rs) simulate a tunnel by presenting a loopback peer with the
+# headers a tunnel adds. Only the real-tunnel job sends traffic through
+# Cloudflare.
 name: key scopes e2e
 
 on:
@@ -98,3 +113,45 @@ jobs:
       - name: Gateway log
         if: always()
         run: cat "$RUNNER_TEMP"/keys-upgrade/home/serve-*.log 2>/dev/null | tail -n 200 || true
+
+  real-tunnel:
+    name: real Cloudflare tunnel (linux-x64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CLOUDFLARED_VERSION: "2026.12.0"
+      # cloudflared-linux-amd64 of that release: the digest GitHub records for
+      # the asset and the one in the release notes, which agree.
+      CLOUDFLARED_SHA256: 55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned toolchain
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: key-scopes-e2e
+      - name: Build the CLI
+        run: cargo build --release -p lightweight-cli --bin hermes
+      - name: cloudflared, pinned and checked
+        run: |
+          mkdir -p "$RUNNER_TEMP/cloudflared"
+          cd "$RUNNER_TEMP/cloudflared"
+          curl -fsSL --retry 3 -o cloudflared \
+            "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-amd64"
+          echo "${CLOUDFLARED_SHA256}  cloudflared" | sha256sum -c -
+          chmod +x cloudflared
+          ./cloudflared --version
+      - name: Keys through a real Cloudflare quick tunnel
+        run: |
+          cd tests/keys
+          python3 tunnel.py "$GITHUB_WORKSPACE/target/release/hermes" "$RUNNER_TEMP/cloudflared/cloudflared" "$RUNNER_TEMP/keys-tunnel"
+      - name: Gateway and tunnel logs
+        if: always()
+        run: |
+          for f in "$RUNNER_TEMP"/keys-tunnel/*/serve-*.log "$RUNNER_TEMP"/keys-tunnel/tunnel-*.log; do
+            [ -f "$f" ] || continue
+            echo "== $f"; tail -n 120 "$f"
+          done

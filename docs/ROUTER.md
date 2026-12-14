@@ -311,6 +311,12 @@ with `403 insufficient_scope` is recorded as a failed load with reason
 for <node> is inference-only; placement needs an administrative key". Give a node
 an administrative key only if a route places models on it. Keys created before
 scopes existed keep full access ("legacy") until a scope is chosen for them.
+Routing is unaffected by such a refusal and no load job is started on the
+node; the deployment's `last_result` in `GET /api/router/v1/placement` carries
+`code: "insufficient_scope"` until the key is widened (`hermes key scope <id>
+admin` on the node takes effect at once) and the next pass loads the model. A
+missing, invalid or revoked node key instead fails the `/v1/capabilities` probe
+with `401`, which marks the node unhealthy and removes it from routing.
 
 Request headers are forwarded by name only. Upstream, a request carries
 `Content-Type`, `Accept`, `X-Request-Id`, and the node's own `Authorization`.

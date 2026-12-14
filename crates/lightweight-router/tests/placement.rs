@@ -93,6 +93,29 @@ const ALIAS: &str = "QwenCoder";
 
 impl RealNode {
     async fn start(tag: &str, available_mib: u64) -> Self {
+        Self::start_with(tag, available_mib, None).await
+    }
+
+    /// A real node that requires a key, as any node a router reaches over a
+    /// network does. It starts with only a static key that nobody hands out;
+    /// the keys a router is given are minted on it with [`Self::mint`], the
+    /// way an operator mints them in the panel.
+    async fn start_keyed(tag: &str, available_mib: u64) -> Self {
+        Self::start_with(
+            tag,
+            available_mib,
+            Some(lightweight_gateway::AuthPolicy::with_static_key(
+                "node-static-key-never-given-out".into(),
+            )),
+        )
+        .await
+    }
+
+    async fn start_with(
+        tag: &str,
+        available_mib: u64,
+        auth: Option<lightweight_gateway::AuthPolicy>,
+    ) -> Self {
         let dir = TempDir::new(tag);
         let path = dir.write(FIXTURE, &GgufBuilder::small_model("llama").build());
         let manager = Arc::new(ModelManager::new(
@@ -110,9 +133,21 @@ impl RealNode {
             GatewayState::new(
                 Arc::new(MockBackend::default()),
                 lightweight_gateway::catalog::shared(None),
-                GatewayConfig {
-                    paths: Some(lightweight_system_info::DataPaths::rooted_at(dir.path())),
-                    ..GatewayConfig::default()
+                {
+                    let paths = lightweight_system_info::DataPaths::rooted_at(dir.path());
+                    paths.create_all().expect("create data dirs");
+                    match auth {
+                        Some(auth) => GatewayConfig {
+                            auth,
+                            manages_keys: true,
+                            paths: Some(paths),
+                            ..GatewayConfig::default()
+                        },
+                        None => GatewayConfig {
+                            paths: Some(paths),
+                            ..GatewayConfig::default()
+                        },
+                    }
                 },
             )
             .with_manager(manager)
@@ -135,6 +170,21 @@ impl RealNode {
             _stop: stop,
             model,
         }
+    }
+
+    /// Mint a key on this node from this machine, as the panel does, and
+    /// return its plaintext. The node honours it on the next request.
+    async fn mint(&self, name: &str, scope: &str) -> String {
+        let response = client()
+            .post(format!("{}/api/v1/gateway/keys", self.base))
+            .json(&json!({"name": name, "scope": scope}))
+            .send()
+            .await
+            .expect("create a key");
+        assert_eq!(response.status().as_u16(), 201, "minting a {scope} key");
+        let body: Value = response.json().await.expect("json");
+        assert_eq!(body["scope"], scope);
+        body["key"].as_str().expect("the plaintext").to_owned()
     }
 
     /// Load the model directly, as an operator would, and wait for the job.
@@ -566,6 +616,86 @@ async fn an_installed_model_becomes_a_warm_standby_and_is_never_loaded_twice() {
     assert!(text.contains(
         "router_placement_actions_total{route=\"Coder\",action=\"load\",result=\"succeeded\"} 1"
     ));
+}
+
+#[tokio::test]
+async fn an_inference_node_key_routes_and_only_an_administrative_node_key_places() {
+    ensure_provider();
+    // Two real nodes that require keys. `a` already serves the model; `b` has
+    // it installed and unloaded, so meeting the target means loading it.
+    let a = RealNode::start_keyed("placement-keyed-a", 32_768).await;
+    a.load_now().await;
+    let b = RealNode::start_keyed("placement-keyed-b", 32_768).await;
+    let a_inference = a.mint("router", "inference").await;
+    let b_inference = b.mint("router", "inference").await;
+    let b_admin = b.mint("router-placement", "admin").await;
+
+    let mut config = coder(
+        "priority",
+        &[("a", &a.base, ALIAS), ("b", &b.base, ALIAS)],
+        Some(json!({"min_ready": 1, "warm_standby": 1, "allowed_nodes": ["a", "b"]})),
+    );
+    config["nodes"][0]["api_key_env"] = json!("NODE_A_KEY");
+    config["nodes"][1]["api_key_env"] = json!("NODE_B_KEY");
+
+    // Inference-only node keys: routing works. Health (`/v1/capabilities`) and
+    // the request path (`/v1/chat/completions`) need nothing more.
+    {
+        let router = Router::start(
+            config.clone(),
+            &[
+                ("NODE_A_KEY", a_inference.as_str()),
+                ("NODE_B_KEY", b_inference.as_str()),
+            ],
+        )
+        .await;
+        router.probe().await;
+        assert_eq!(
+            router.chat(hi()).await.status(),
+            200,
+            "routed with an inference key"
+        );
+
+        // Placement on `b` is refused by the node, with the node's own code
+        // kept so the operator is told "needs an admin key", and nothing was
+        // loaded.
+        let failed = poll("placement on b to be refused", 20, async || {
+            router.reconcile().await;
+            let route = router.coder().await;
+            let last = route["deployments"][1]["last_result"].clone();
+            (last["result"] == "failed").then_some(last)
+        })
+        .await;
+        assert_eq!(failed["code"], "insufficient_scope", "{failed}");
+        assert_eq!(failed["reason"], "load_rejected", "{failed}");
+        settled(&router).await;
+        assert_eq!(
+            b.load_jobs().await,
+            0,
+            "an inference key must not load a model"
+        );
+        assert!(
+            router
+                .state
+                .metrics
+                .placement_actions("Coder", "load", "failed")
+                >= 1
+        );
+    }
+
+    // The same node with an administrative node key: placement loads it.
+    let router = Router::start(
+        config,
+        &[
+            ("NODE_A_KEY", a_inference.as_str()),
+            ("NODE_B_KEY", b_admin.as_str()),
+        ],
+    )
+    .await;
+    let route = router.until_ready(2).await;
+    assert_eq!(route["deployments"][1]["state"], "ready", "{route}");
+    assert_eq!(b.load_jobs().await, 1);
+    assert_eq!(router.chat(hi()).await.status(), 200);
 }
 
 #[tokio::test]
