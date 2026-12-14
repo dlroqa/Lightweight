@@ -93,7 +93,14 @@ impl Server {
         let paths = lightweight_system_info::DataPaths::rooted_at(&root);
         paths.create_all().expect("create data dirs");
         let (record, ordinary) = lightweight_store::ApiKeyStore::new(paths.api_keys_file())
-            .create("remote-agent", lightweight_store::RateLimit::default())
+            // Administrative, so these tests keep exercising what they were
+            // written for — the machine-only line and the proxy's notion of
+            // "local" — rather than stopping at the scope check in front of it.
+            .create(
+                "remote-agent",
+                lightweight_store::RateLimit::default(),
+                lightweight_store::KeyScope::Admin,
+            )
             .expect("create an ordinary key");
         let server = Self::serve(
             peer,

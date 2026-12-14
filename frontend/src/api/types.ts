@@ -265,6 +265,13 @@ export interface ApiKeyLimit {
   per_day: number | null;
 }
 
+/**
+ * What a key may do. `inference`: chat, completions and listing models.
+ * `admin`: also model management and every other key-protected operation.
+ * See docs/KEY_SCOPES.md.
+ */
+export type KeyScope = "inference" | "admin";
+
 /** One API key, as the panel sees it — never the secret, never its hash. */
 export interface ApiKeyView {
   id: string;
@@ -272,6 +279,14 @@ export interface ApiKeyView {
   prefix: string;
   created_at: number;
   limit: ApiKeyLimit;
+  /**
+   * The scope the key is enforced at. Optional only because a gateway before
+   * scopes does not send it; such a gateway lets every key manage models, so
+   * the panel reads a missing scope as `admin`.
+   */
+  scope?: KeyScope;
+  /** Created before scopes and never given one: enforced as `admin`. */
+  legacy?: boolean;
   total: number;
   last_used: number | null;
   in_last_minute: number;
@@ -285,6 +300,8 @@ export interface CreatedKey {
   prefix: string;
   created_at: number;
   limit: ApiKeyLimit;
+  scope?: KeyScope;
+  legacy?: boolean;
   key: string;
 }
 
@@ -364,6 +381,31 @@ export interface RemovalReport {
   /** Absent from a gateway older than this field. */
   file?: "deleted" | "kept" | "already_missing";
   path?: string;
+  /** Whether the file was the user's own imported original. Absent from older gateways. */
+  imported?: boolean;
+  /**
+   * Which removal was asked for: `delete` (the file and the entry) or
+   * `catalog_only` (the entry; the file is left alone). Absent from older
+   * gateways.
+   */
+  operation?: "delete" | "catalog_only";
+}
+
+/** What `DELETE /api/v1/models/{id}` is asked to do. */
+export interface RemovalOptions {
+  /** Delete the model's file too. `false` removes the list entry only. */
+  deleteFile: boolean;
+  /**
+   * The user confirmed deleting an *imported* original — their own file,
+   * never copied. Sent only from the imported model's delete dialog.
+   */
+  confirmImportedFile?: boolean;
+  /**
+   * The path the dialog showed. A precondition: the Gateway refuses
+   * (`model_path_changed`) if the model now names another file. Never used to
+   * find a file.
+   */
+  expectedPath?: string | null;
 }
 
 export interface HeaderDetail {

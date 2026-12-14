@@ -88,6 +88,63 @@ impl RateLimit {
     }
 }
 
+/// What a key is allowed to do.
+///
+/// Two levels, and deliberately only two. A key handed to a chat harness or an
+/// agent needs to *use* the engine: send completions, list the models it may
+/// name. It has no business downloading gigabytes onto the machine, swapping
+/// the resident model out from under every other caller, or deleting a model
+/// file from disk — and before scopes existed, any valid key could do all of
+/// that. [`KeyScope::Inference`] is that first, small set;
+/// [`KeyScope::Admin`] is everything the key-protected surface offers.
+///
+/// The order is the order of privilege (`Inference < Admin`), so a check reads
+/// as "at least this much" (`scope >= KeyScope::Admin`) and a third level,
+/// should one ever be needed, slots in without every comparison being
+/// rewritten.
+///
+/// What a scope does **not** change: machine-only operations (minting and
+/// revoking keys, rewriting the bind list, moving model storage) still demand
+/// a request from this machine, whatever the key. An administrative key is not
+/// physical access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyScope {
+    /// Chat and completions, and listing what can be served. Nothing that
+    /// changes what the machine holds or runs.
+    Inference,
+    /// Everything a key can reach: model management (download, import, load,
+    /// unload, rename, delete — including deleting files from disk),
+    /// benchmarks, jobs, logs, conversations, settings and metrics.
+    Admin,
+}
+
+impl KeyScope {
+    /// The spelling used on the wire, on disk and on the command line.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inference => "inference",
+            Self::Admin => "admin",
+        }
+    }
+
+    /// Parse the wire spelling. `None` for anything else, so a caller can
+    /// refuse an unknown scope rather than guess at one.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "inference" => Some(Self::Inference),
+            "admin" => Some(Self::Admin),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for KeyScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// One key, as stored — everything but the key itself.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiKeyRecord {
@@ -104,6 +161,38 @@ pub struct ApiKeyRecord {
     /// Its usage ceiling.
     #[serde(default)]
     pub limit: RateLimit,
+    /// What it may do, or `None` for a key minted before scopes existed.
+    ///
+    /// Optional on disk rather than defaulted, and that is the whole migration
+    /// plan. A key written by 0.9.0 or earlier has no `scope` field, and before
+    /// this change it could manage models; reading it as `Inference` would cut
+    /// a working Router or script off mid-upgrade, and reading it as an
+    /// explicit `Admin` would make that grant look deliberate. `None` keeps the
+    /// old behaviour ([`ApiKeyRecord::effective_scope`] is `Admin`) while
+    /// recording that nobody chose it, so the panel and `hermes key list` can
+    /// say "created before permissions; choose a scope".
+    ///
+    /// Skipped when absent so that rewriting the file — a revoke, a limit
+    /// change — leaves a legacy key legacy instead of silently promoting it to
+    /// a chosen `Admin`. Older builds ignore the field when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<KeyScope>,
+}
+
+impl ApiKeyRecord {
+    /// The scope this key is enforced at.
+    ///
+    /// A legacy key (no stored scope) is administrative, because that is what
+    /// it was before scopes existed: upgrading must never silently take access
+    /// away, and the operator narrows it by choosing a scope.
+    pub fn effective_scope(&self) -> KeyScope {
+        self.scope.unwrap_or(KeyScope::Admin)
+    }
+
+    /// Whether this key predates scopes and nobody has chosen one for it yet.
+    pub const fn is_legacy(&self) -> bool {
+        self.scope.is_none()
+    }
 }
 
 /// The file on disk.
@@ -146,10 +235,16 @@ impl ApiKeyStore {
 
     /// Mint a new key. Returns the record and the plaintext key, which is the
     /// only time the plaintext exists outside the caller's request.
+    ///
+    /// The scope is required, not defaulted here: which default is right
+    /// (least privilege for a fresh key) is a decision for the surface the
+    /// operator is using, and a new key is never written without one — only
+    /// keys from before scopes existed are legacy.
     pub fn create(
         &self,
         name: &str,
         limit: RateLimit,
+        scope: KeyScope,
     ) -> Result<(ApiKeyRecord, String), StoreError> {
         let secret = generate_secret().map_err(|err| StoreError::io("generating a key", err))?;
         let full = format!("{KEY_PREFIX}{secret}");
@@ -160,6 +255,7 @@ impl ApiKeyStore {
             hash: sha256_hex(&full),
             created_at: now_unix(),
             limit,
+            scope: Some(scope),
         };
 
         let mut file = self.read()?;
@@ -187,6 +283,22 @@ impl ApiKeyStore {
             return Ok(false);
         };
         record.limit = limit;
+        self.write(&file)?;
+        Ok(true)
+    }
+
+    /// Choose a key's scope. Returns whether the key was found.
+    ///
+    /// This is also how a legacy key stops being legacy: once an operator has
+    /// chosen, even `Admin`, the choice is recorded and the key is no longer
+    /// flagged. Only the named key is touched; every other record is written
+    /// back exactly as read, so a legacy neighbour stays legacy.
+    pub fn set_scope(&self, id: &str, scope: KeyScope) -> Result<bool, StoreError> {
+        let mut file = self.read()?;
+        let Some(record) = file.keys.iter_mut().find(|record| record.id == id) else {
+            return Ok(false);
+        };
+        record.scope = Some(scope);
         self.write(&file)?;
         Ok(true)
     }
@@ -277,7 +389,7 @@ mod tests {
     fn a_created_key_verifies_and_its_secret_is_never_stored() {
         let (dir, store) = store("create");
         let (record, full) = store
-            .create("harness", RateLimit::default())
+            .create("harness", RateLimit::default(), KeyScope::Inference)
             .expect("create");
         assert!(full.starts_with("sk-lw-"));
         assert!(record.prefix.starts_with("sk-lw-"));
@@ -299,7 +411,9 @@ mod tests {
     #[test]
     fn a_revoked_key_stops_verifying() {
         let (dir, store) = store("revoke");
-        let (record, full) = store.create("temp", RateLimit::default()).expect("create");
+        let (record, full) = store
+            .create("temp", RateLimit::default(), KeyScope::Inference)
+            .expect("create");
         assert!(store.verify(&full).expect("verify").is_some());
 
         assert!(store.revoke(&record.id).expect("revoke"));
@@ -314,7 +428,9 @@ mod tests {
     #[test]
     fn a_limit_can_be_set_after_creation() {
         let (dir, store) = store("limit");
-        let (record, _) = store.create("k", RateLimit::default()).expect("create");
+        let (record, _) = store
+            .create("k", RateLimit::default(), KeyScope::Inference)
+            .expect("create");
         let limit = RateLimit {
             per_minute: Some(60),
             per_day: Some(2000),
@@ -335,7 +451,9 @@ mod tests {
             br#"{"version":1,"keys":[],"rotation":{"days":90}}"#,
         )
         .expect("write");
-        store.create("k", RateLimit::default()).expect("create");
+        store
+            .create("k", RateLimit::default(), KeyScope::Inference)
+            .expect("create");
         let raw: serde_json::Value =
             serde_json::from_slice(&std::fs::read(store.path()).expect("read")).expect("json");
         assert_eq!(raw["rotation"]["days"], 90, "unknown key dropped: {raw}");
@@ -352,5 +470,118 @@ mod tests {
             StoreError::Unreadable { .. }
         ));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A record exactly as 0.9.0 wrote it: no `scope` field.
+    const V090_FILE: &str = r#"{
+  "version": 1,
+  "keys": [
+    {
+      "id": "0011223344556677",
+      "name": "router",
+      "prefix": "sk-lw-aaaaaaaa",
+      "hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "created_at": 1700000000,
+      "limit": { "per_minute": null, "per_day": null }
+    }
+  ]
+}
+"#;
+
+    #[test]
+    fn a_key_written_before_scopes_reads_as_legacy_with_full_access() {
+        let (dir, store) = store("legacy-read");
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(store.path(), V090_FILE).expect("write");
+        let keys = store.list().expect("list");
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].scope, None);
+        assert!(keys[0].is_legacy());
+        assert_eq!(
+            keys[0].effective_scope(),
+            KeyScope::Admin,
+            "upgrading must not silently remove access from an existing key"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_new_key_always_records_the_scope_it_was_created_with() {
+        let (dir, store) = store("new-scope");
+        let (inference, _) = store
+            .create("chat", RateLimit::default(), KeyScope::Inference)
+            .expect("create");
+        let (admin, _) = store
+            .create("router", RateLimit::default(), KeyScope::Admin)
+            .expect("create");
+        assert_eq!(inference.scope, Some(KeyScope::Inference));
+        assert!(!admin.is_legacy());
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(store.path()).expect("read")).expect("json");
+        assert_eq!(raw["keys"][0]["scope"], "inference");
+        assert_eq!(raw["keys"][1]["scope"], "admin");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rewriting_the_file_leaves_a_legacy_key_legacy() {
+        // A revoke, a limit change or a scope change on one key rewrites the
+        // whole file. None of them may promote a neighbouring legacy key to an
+        // explicit scope nobody chose.
+        let (dir, store) = store("legacy-preserved");
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(store.path(), V090_FILE).expect("write");
+
+        let (other, _) = store
+            .create("temp", RateLimit::default(), KeyScope::Inference)
+            .expect("create");
+        let limit = RateLimit {
+            per_minute: Some(5),
+            per_day: None,
+        };
+        assert!(store.set_limit(&other.id, limit).expect("limit"));
+        assert!(store.set_scope(&other.id, KeyScope::Admin).expect("scope"));
+        assert!(store.revoke(&other.id).expect("revoke"));
+
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(store.path()).expect("read")).expect("json");
+        assert!(
+            raw["keys"][0].get("scope").is_none(),
+            "the legacy key gained a scope: {raw}"
+        );
+        assert!(store.list().expect("list")[0].is_legacy());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn choosing_a_scope_for_a_legacy_key_records_the_choice() {
+        let (dir, store) = store("legacy-choose");
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(store.path(), V090_FILE).expect("write");
+        assert!(
+            store
+                .set_scope("0011223344556677", KeyScope::Inference)
+                .expect("scope")
+        );
+        let read = store.list().expect("list");
+        assert_eq!(read[0].scope, Some(KeyScope::Inference));
+        assert_eq!(read[0].effective_scope(), KeyScope::Inference);
+        assert!(
+            !store.set_scope("missing", KeyScope::Admin).expect("scope"),
+            "an unknown id is reported, not created"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn scopes_are_ordered_by_privilege_and_spelled_in_snake_case() {
+        assert!(KeyScope::Inference < KeyScope::Admin);
+        assert_eq!(KeyScope::Admin.to_string(), "admin");
+        assert_eq!(KeyScope::parse("inference"), Some(KeyScope::Inference));
+        assert_eq!(KeyScope::parse("Admin"), None, "the spelling is exact");
+        assert_eq!(
+            serde_json::to_string(&KeyScope::Inference).expect("json"),
+            "\"inference\""
+        );
     }
 }

@@ -17,7 +17,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use lightweight_core::Actionable;
 use lightweight_store::{
-    ApiConfig, ApiKeyRecord, Conversation, ConversationStore, RateLimit, Settings, StoreError,
+    ApiConfig, ApiKeyRecord, Conversation, ConversationStore, KeyScope, RateLimit, Settings,
+    StoreError,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -339,7 +340,9 @@ fn unix_now() -> u64 {
 // These are the security-relevant control endpoints. Two rules run through all
 // of them:
 //
-//   * **Reads are open to any authenticated caller; writes are loopback-only.**
+//   * **Reads need an administrative caller; writes are loopback-only.**
+//     (An inference-only key reaches none of this: `authorize` requires the
+//     administrative scope, see `docs/KEY_SCOPES.md`.)
 //     A key handed to a remote agent lets it *use* the gateway. It must not let
 //     it mint more keys or widen the bind set — revoking a leaked key is
 //     pointless if its holder can add three more, and broadening exposure
@@ -359,6 +362,12 @@ struct KeyView {
     prefix: String,
     created_at: u64,
     limit: RateLimit,
+    /// The scope the key is enforced at — for a legacy key, `admin`.
+    scope: KeyScope,
+    /// Whether the key predates scopes and nobody has chosen one for it. Its
+    /// `scope` is then what it was before scopes existed, not a decision, and
+    /// the panel asks the operator to make one.
+    legacy: bool,
     total: u64,
     last_used: Option<u64>,
     in_last_minute: u32,
@@ -373,6 +382,8 @@ impl KeyView {
             prefix: record.prefix,
             created_at: record.created_at,
             limit: record.limit,
+            scope: record.effective_scope(),
+            legacy: record.is_legacy(),
             total: usage.total,
             last_used: usage.last_used,
             in_last_minute: usage.in_last_minute,
@@ -426,11 +437,24 @@ pub async fn list_keys(State(state): State<Arc<GatewayState>>, headers: HeaderMa
 }
 
 /// The body of a create request.
+///
+/// `scope` is optional and, when absent, means **inference**: least privilege
+/// is the default for a new key, and an operator who wants a key that can
+/// manage models says so. A scope that is not one of the known spellings is a
+/// 400, never a guess — a typo must not mint a key with more (or less) access
+/// than was asked for.
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct CreateKey {
     name: String,
     limit: RateLimit,
+    scope: Option<KeyScope>,
+}
+
+/// The body of a scope change.
+#[derive(Deserialize)]
+struct SetScope {
+    scope: KeyScope,
 }
 
 /// `POST /api/v1/gateway/keys` — mint a key, returning its plaintext once.
@@ -458,7 +482,8 @@ pub async fn create_key(
         }
     };
 
-    match blocking(move || store.create(&request.name, request.limit)).await {
+    let scope = request.scope.unwrap_or(KeyScope::Inference);
+    match blocking(move || store.create(&request.name, request.limit, scope)).await {
         Ok((record, plaintext)) => {
             // The store now has the key; make the running gateway honour it on
             // the very next request rather than at the next restart.
@@ -473,6 +498,8 @@ pub async fn create_key(
                     "prefix": record.prefix,
                     "created_at": record.created_at,
                     "limit": record.limit,
+                    "scope": record.effective_scope(),
+                    "legacy": record.is_legacy(),
                     "key": plaintext,
                 })),
             )
@@ -556,6 +583,67 @@ pub async fn set_key_limit(
             // Enforce the new ceiling from the next request, not the next restart.
             state.refresh_keys();
             (StatusCode::OK, axum::Json(json!({ "updated": true }))).into_response()
+        }
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({
+                "error": {
+                    "message": "no key with that id",
+                    "type": "invalid_request_error",
+                    "code": "not_found",
+                }
+            })),
+        )
+            .into_response(),
+        Err(failure) => failure.into_response(),
+    }
+}
+
+/// `PUT /api/v1/gateway/keys/{id}/scope` — choose what one key may do.
+///
+/// The same guards as every other key write: administrative credentials (or
+/// the loopback marker) *and* a request from this machine. A remote
+/// administrative key can therefore not widen itself or any other key; scope
+/// is granted by whoever has the machine, like the key itself.
+///
+/// Choosing a scope for a legacy key is how it stops being legacy, even when
+/// the choice is `admin`: the grant is then a decision on record rather than an
+/// inheritance from before scopes existed. The live policy is refreshed at
+/// once, so narrowing a key takes effect on its very next request.
+pub async fn set_key_scope(
+    State(state): State<Arc<GatewayState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    peer: PeerKey,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(refusal) = authorize(&state, &headers) {
+        return refusal;
+    }
+    if let Some(refusal) = require_local(&peer) {
+        return refusal;
+    }
+    let Some(store) = state.api_keys_store() else {
+        return no_data_directory();
+    };
+    let SetScope { scope } = match serde_json::from_slice(&body) {
+        Ok(parsed) => parsed,
+        Err(err) => return bad_request("scope", &err.to_string()),
+    };
+    let for_store = id.clone();
+    match blocking(move || store.set_scope(&for_store, scope)).await {
+        Ok(true) => {
+            state.refresh_keys();
+            (
+                StatusCode::OK,
+                axum::Json(json!({
+                    "updated": true,
+                    "id": id,
+                    "scope": scope,
+                    "legacy": false,
+                })),
+            )
+                .into_response()
         }
         Ok(false) => (
             StatusCode::NOT_FOUND,

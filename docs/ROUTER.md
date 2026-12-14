@@ -299,6 +299,19 @@ Two separate trust boundaries:
   `Bearer no-key-required` is accepted.
 - **Router to node:** each node's own key, sent on probes and on requests.
 
+**Which scope a node key needs** (see [KEY_SCOPES.md](KEY_SCOPES.md)). Routing —
+probing `/v1/capabilities` and forwarding `/v1/chat/completions` and
+`/v1/completions` — needs only an **inference** key; create one on the node with
+`hermes key create --name router`. [Placement](#placement) loads models through
+the node's control API (`/api/v1/models`, `/api/v1/models/{id}/load`,
+`/api/v1/jobs/{id}`) and so needs an **administrative** key
+(`hermes key create --name router --scope admin`). A node that answers placement
+with `403 insufficient_scope` is recorded as a failed load with reason
+`load_rejected` and code `insufficient_scope`, and the router logs "the node key
+for <node> is inference-only; placement needs an administrative key". Give a node
+an administrative key only if a route places models on it. Keys created before
+scopes existed keep full access ("legacy") until a scope is chosen for them.
+
 Request headers are forwarded by name only. Upstream, a request carries
 `Content-Type`, `Accept`, `X-Request-Id`, and the node's own `Authorization`.
 The client's `Authorization`, its cookies, its session header and any other

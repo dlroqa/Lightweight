@@ -14,7 +14,7 @@
 //! exactly that: LAN exposure is opt-in and authenticated, and it is not
 //! something a user can end up with by accident.
 
-use lightweight_store::ApiKeyRecord;
+use lightweight_store::{ApiKeyRecord, KeyScope};
 use std::net::IpAddr;
 
 /// How requests are authenticated.
@@ -63,6 +63,40 @@ impl std::fmt::Debug for AuthPolicy {
 /// key — which carry no per-key identity. `Some` names the store key that
 /// matched, so the caller can attribute the request and apply that key's limit.
 pub type Caller = Option<ApiKeyRecord>;
+
+/// What a request's credentials entitle it to.
+///
+/// [`Caller`] answers *who*; this adds *how much*. The two travel together
+/// because every place that admits a request needs both: the generation path
+/// meters by key and the control path refuses by scope.
+///
+/// The scope is decided here, once, rather than at each handler, so the rule
+/// for each kind of credential is written in exactly one place:
+///
+/// * auth **disabled** (a loopback-only gateway with no key) is `Admin` — there
+///   is no credential to scope, and the network boundary is the control, as it
+///   always was;
+/// * the **static key** (`--api-key`, `HERMES_API_KEY`) is `Admin` — it is the
+///   operator's own out-of-band credential, and narrowing it would lock the
+///   operator out of the gateway they started;
+/// * a **named key** is its stored scope, and a key minted before scopes
+///   existed is `Admin` until someone chooses (see
+///   [`ApiKeyRecord::effective_scope`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Grant {
+    /// The store key that matched, for attribution and metering. `None` for
+    /// the anonymous cases.
+    pub key: Caller,
+    /// What the request may do.
+    pub scope: KeyScope,
+}
+
+impl Grant {
+    /// Whether this grant is at least `required`.
+    pub fn allows(&self, required: KeyScope) -> bool {
+        self.scope >= required
+    }
+}
 
 /// Why a request was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,10 +185,19 @@ impl AuthPolicy {
     /// key's record so the caller can attribute the request and meter it; every
     /// other admitted case is anonymous.
     pub fn identify(&self, header: Option<&str>) -> Result<Caller, AuthFailure> {
+        self.grant(header).map(|grant| grant.key)
+    }
+
+    /// Check the header and report both which key admitted the request and
+    /// what it may do. See [`Grant`] for how each credential is scoped.
+    pub fn grant(&self, header: Option<&str>) -> Result<Grant, AuthFailure> {
         let Self::Required { static_key, named } = self else {
             // Disabled accepts everything, including a missing header. This is
             // the branch `Bearer no-key-required` lands in.
-            return Ok(None);
+            return Ok(Grant {
+                key: None,
+                scope: KeyScope::Admin,
+            });
         };
 
         let presented = header
@@ -171,11 +214,17 @@ impl AuthPolicy {
         if let Some(key) = static_key
             && constant_time_eq(presented.as_bytes(), key.as_bytes())
         {
-            return Ok(None);
+            return Ok(Grant {
+                key: None,
+                scope: KeyScope::Admin,
+            });
         }
 
         lightweight_store::verify_against(named, presented)
-            .map(Some)
+            .map(|record| Grant {
+                scope: record.effective_scope(),
+                key: Some(record),
+            })
             .ok_or(AuthFailure::Invalid)
     }
 
@@ -304,7 +353,11 @@ mod tests {
         ));
         let store = lightweight_store::ApiKeyStore::new(dir.join("api-keys.json"));
         let (record, full) = store
-            .create("harness", lightweight_store::RateLimit::default())
+            .create(
+                "harness",
+                lightweight_store::RateLimit::default(),
+                KeyScope::Inference,
+            )
             .expect("create");
 
         let policy = AuthPolicy::build(
@@ -442,5 +495,77 @@ mod tests {
         assert_eq!(key.len(), 48);
         assert!(key.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(key, generate_key().expect("entropy"));
+    }
+
+    fn named_policy(
+        tag: &str,
+        scope: Option<KeyScope>,
+    ) -> (std::path::PathBuf, AuthPolicy, String) {
+        let dir = std::env::temp_dir().join(format!(
+            "hermes-auth-scope-{tag}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        let store = lightweight_store::ApiKeyStore::new(dir.join("api-keys.json"));
+        let (_, full) = store
+            .create(
+                "k",
+                lightweight_store::RateLimit::default(),
+                scope.unwrap_or(KeyScope::Admin),
+            )
+            .expect("create");
+        let mut named = store.list().expect("list");
+        if scope.is_none() {
+            // What a key minted before scopes existed reads as.
+            named[0].scope = None;
+        }
+        let policy = AuthPolicy::Required {
+            static_key: Some("static".into()),
+            named,
+        };
+        (dir, policy, format!("Bearer {full}"))
+    }
+
+    #[test]
+    fn a_named_key_is_granted_exactly_its_stored_scope() {
+        let (dir, policy, bearer) = named_policy("inference", Some(KeyScope::Inference));
+        let grant = policy.grant(Some(&bearer)).expect("grant");
+        assert_eq!(grant.scope, KeyScope::Inference);
+        assert!(grant.allows(KeyScope::Inference));
+        assert!(!grant.allows(KeyScope::Admin));
+        assert!(grant.key.is_some());
+        std::fs::remove_dir_all(&dir).ok();
+
+        let (dir, policy, bearer) = named_policy("admin", Some(KeyScope::Admin));
+        assert!(
+            policy
+                .grant(Some(&bearer))
+                .expect("grant")
+                .allows(KeyScope::Admin)
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_key_from_before_scopes_keeps_administrative_access() {
+        let (dir, policy, bearer) = named_policy("legacy", None);
+        let grant = policy.grant(Some(&bearer)).expect("grant");
+        assert_eq!(grant.scope, KeyScope::Admin);
+        assert!(grant.key.is_some_and(|record| record.is_legacy()));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_static_key_and_a_keyless_loopback_gateway_are_administrative() {
+        let (dir, policy, _) = named_policy("static", Some(KeyScope::Inference));
+        let grant = policy.grant(Some("Bearer static")).expect("grant");
+        assert_eq!(grant.scope, KeyScope::Admin);
+        assert_eq!(grant.key, None);
+        std::fs::remove_dir_all(&dir).ok();
+
+        let open = AuthPolicy::Disabled.grant(None).expect("grant");
+        assert_eq!(open.scope, KeyScope::Admin);
     }
 }

@@ -710,6 +710,7 @@ mod tests {
                     per_minute: Some(2),
                     per_day: None,
                 },
+                lightweight_store::KeyScope::Inference,
             )
             .expect("create");
         let bearer = format!("Bearer {full}");

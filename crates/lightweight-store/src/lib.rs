@@ -34,7 +34,9 @@ pub mod settings;
 pub mod storage_config;
 
 pub use api_config::{ApiConfig, ApiConfigStore};
-pub use api_keys::{ApiKeyRecord, ApiKeyStore, RateLimit, generate_secret, verify_against};
+pub use api_keys::{
+    ApiKeyRecord, ApiKeyStore, KeyScope, RateLimit, generate_secret, verify_against,
+};
 pub use conversations::{Conversation, ConversationStore, ConversationSummary, StoredMessage};
 pub use error::StoreError;
 pub use settings::{GatewaySettings, Settings, SettingsStore};

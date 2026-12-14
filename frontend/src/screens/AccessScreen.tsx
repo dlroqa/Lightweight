@@ -19,6 +19,7 @@ import type {
   ApiKeyView,
   CreatedKey,
   GatewayBindConfig,
+  KeyScope,
 } from "../api/types";
 import { Card } from "../components/Card";
 import { Empty, ErrorState, Loading, Pill } from "../components/Bits";
@@ -63,6 +64,40 @@ function relativeTime(unixSeconds: number | null): string {
   return `${Math.floor(seconds / 86_400)}d ago`;
 }
 
+/**
+ * What each scope is for, in the words the operator chooses by. One table so
+ * the create form, the empty state, the reveal panel and the key list can
+ * never describe the same scope two different ways. Mirrors docs/KEY_SCOPES.md.
+ */
+const SCOPES: Record<
+  KeyScope,
+  { label: string; who: string; can: string; cannot: string }
+> = {
+  inference: {
+    label: "Inference only",
+    who: "For an app or agent that only needs to chat.",
+    can: "Can send chat and completion requests and list models.",
+    cannot:
+      "Cannot download, import, load, unload, change or delete models, or reach other admin operations.",
+  },
+  admin: {
+    label: "Administrative",
+    who: "For a machine or person that manages models — for example a Router doing placement.",
+    can: "Can do everything an inference key can, and also manage models (including deleting model files from disk), benchmarks, jobs, logs and metrics.",
+    cannot:
+      "Cannot create or revoke keys, change the bind addresses or move model storage — those stay on this machine.",
+  },
+};
+
+/**
+ * The scope a listed key is enforced at. A gateway from before scopes sends
+ * none, and there every key can manage models, so a missing scope is shown as
+ * what it is in effect: administrative.
+ */
+function effectiveScope(key: { scope?: KeyScope }): KeyScope {
+  return key.scope ?? "admin";
+}
+
 function describeLimit(limit: ApiKeyLimit): string {
   const parts: string[] = [];
   if (limit.per_minute != null) parts.push(`${limit.per_minute}/min`);
@@ -103,7 +138,14 @@ export function AccessScreen() {
 
         <BindCard local={local} hasKeys={Boolean((keys.data ?? []).length)} onSaved={gateway.refresh} />
 
-        <KeysCard keys={keys.data} error={keys.error} loading={keys.loading} local={local} onChange={keys.refresh} />
+        <KeysCard
+          keys={keys.data}
+          error={keys.error}
+          loading={keys.loading}
+          local={local}
+          baseUrl={baseUrl}
+          onChange={keys.refresh}
+        />
       </div>
     </>
   );
@@ -195,15 +237,21 @@ function KeysCard({
   error,
   loading,
   local,
+  baseUrl,
   onChange,
 }: {
   keys: ApiKeyView[] | null;
   error: ApiError | null;
   loading: boolean;
   local: boolean;
+  baseUrl: string;
   onChange: () => void;
 }) {
   const [name, setName] = useState("");
+  // Least privilege by default: a key that can only chat is the safe thing to
+  // hand out by mistake.
+  const [scope, setScope] = useState<KeyScope>("inference");
+  const nameRef = useRef<HTMLInputElement>(null);
   const [perMinute, setPerMinute] = useState("");
   const [perDay, setPerDay] = useState("");
   const [creating, setCreating] = useState(false);
@@ -218,11 +266,12 @@ function KeysCard({
         per_minute: perMinute.trim() ? Number(perMinute) : null,
         per_day: perDay.trim() ? Number(perDay) : null,
       };
-      const key = await api.createKey({ name: name.trim(), limit });
+      const key = await api.createKey({ name: name.trim(), limit, scope });
       setCreated(key);
       setName("");
       setPerMinute("");
       setPerDay("");
+      setScope("inference");
       onChange();
     } catch (cause) {
       setActionError(cause instanceof Error ? cause.message : String(cause));
@@ -242,7 +291,13 @@ function KeysCard({
         ) : undefined
       }
     >
-      {created && <RevealOnce created={created} onDismiss={() => setCreated(null)} />}
+      {created && (
+        <RevealOnce created={created} baseUrl={baseUrl} onDismiss={() => setCreated(null)} />
+      )}
+
+      {local && (
+        <ScopeChoice value={scope} onChange={setScope} />
+      )}
 
       {local ? (
         <div
@@ -257,6 +312,7 @@ function KeysCard({
           <label className="field" style={{ flex: "2 1 180px" }}>
             <span className="field__label">Key name</span>
             <input
+              ref={nameRef}
               className="input"
               placeholder="e.g. research-agent"
               value={name}
@@ -289,7 +345,7 @@ function KeysCard({
             disabled={creating}
             onClick={create}
           >
-            <Plus size={15} /> Create key
+            <Plus size={15} /> Create {scope === "admin" ? "administrative" : "inference-only"} key
           </button>
         </div>
       ) : (
@@ -315,17 +371,143 @@ function KeysCard({
             <KeyRow key={key.id} value={key} local={local} onChange={onChange} onError={setActionError} />
           ))}
         </div>
-      ) : (
-        <Empty
-          title="No API keys yet"
-          hint={local ? "Create one above to let an agent authenticate." : undefined}
+      ) : local ? (
+        <FirstKeyChooser
+          onChoose={(chosen) => {
+            setScope(chosen);
+            nameRef.current?.focus();
+          }}
         />
+      ) : (
+        <Empty title="No API keys yet" />
       )}
     </Card>
   );
 }
 
-function RevealOnce({ created, onDismiss }: { created: CreatedKey; onDismiss: () => void }) {
+/**
+ * The scope choice on the create form: two options side by side, each saying
+ * who it is for and what it can and cannot do, so the operator chooses by
+ * purpose rather than by a word they have to look up.
+ */
+function ScopeChoice({ value, onChange }: { value: KeyScope; onChange: (scope: KeyScope) => void }) {
+  return (
+    <fieldset
+      style={{
+        border: 0,
+        padding: 0,
+        margin: "0 0 12px",
+        display: "grid",
+        gap: 8,
+        gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))",
+      }}
+    >
+      <legend className="field__label" style={{ marginBottom: 6 }}>
+        What may this key do?
+      </legend>
+      {(["inference", "admin"] as const).map((option) => {
+        const about = SCOPES[option];
+        const selected = value === option;
+        return (
+          <label
+            key={option}
+            style={{
+              display: "flex",
+              gap: 10,
+              alignItems: "flex-start",
+              padding: "10px 12px",
+              border: `1px solid ${selected ? "var(--accent)" : "var(--rule)"}`,
+              borderRadius: "var(--radius)",
+              cursor: "pointer",
+            }}
+          >
+            <input
+              type="radio"
+              name="key-scope"
+              value={option}
+              checked={selected}
+              onChange={() => onChange(option)}
+              style={{ marginTop: 3 }}
+            />
+            <span style={{ display: "grid", gap: 3 }}>
+              <span style={{ fontWeight: 600, display: "flex", gap: 8, alignItems: "center" }}>
+                {about.label}
+                {option === "inference" && <Pill tone="neutral">default</Pill>}
+              </span>
+              <span className="card__note">{about.who}</span>
+              <span className="card__note">{about.can}</span>
+              <span className="card__note">{about.cannot}</span>
+            </span>
+          </label>
+        );
+      })}
+    </fieldset>
+  );
+}
+
+/**
+ * What a fresh install shows instead of an empty list: the two kinds of key
+ * side by side, each with who it is for and a button that sets up the form
+ * for it. Nothing is created until the operator names the key and confirms.
+ */
+function FirstKeyChooser({ onChoose }: { onChoose: (scope: KeyScope) => void }) {
+  return (
+    <div style={{ display: "grid", gap: 10 }}>
+      <div className="card__note">
+        No API keys yet. A key lets another program use this gateway. Pick the kind you need, then name it in the form above and create it:
+      </div>
+      <div
+        style={{
+          display: "grid",
+          gap: 10,
+          gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))",
+        }}
+      >
+        {(["inference", "admin"] as const).map((option) => {
+          const about = SCOPES[option];
+          return (
+            <div
+              key={option}
+              style={{
+                display: "grid",
+                gap: 6,
+                padding: "12px 14px",
+                border: "1px solid var(--rule)",
+                borderRadius: "var(--radius)",
+              }}
+            >
+              <strong>{about.label}</strong>
+              <span className="card__note">{about.who}</span>
+              <span className="card__note">{about.can}</span>
+              <span className="card__note">{about.cannot}</span>
+              <button
+                type="button"
+                className={option === "inference" ? "btn btn--primary" : "btn"}
+                style={{ justifySelf: "start" }}
+                onClick={() => onChoose(option)}
+              >
+                <Plus size={14} />{" "}
+                {option === "inference" ? "Create an inference key" : "Create an administrative key"}
+              </button>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function RevealOnce({
+  created,
+  baseUrl,
+  onDismiss,
+}: {
+  created: CreatedKey;
+  baseUrl: string;
+  onDismiss: () => void;
+}) {
+  const scope = effectiveScope(created);
+  const about = SCOPES[scope];
   const [copied, setCopied] = useState(false);
   // Move focus to the reveal the moment it appears: it carries a secret shown
   // only once, and a keyboard or screen-reader user must be taken to it rather
@@ -375,6 +557,17 @@ function RevealOnce({ created, onDismiss }: { created: CreatedKey; onDismiss: ()
           {copied ? "Copied" : "Copy"}
         </button>
       </div>
+      <div style={{ display: "grid", gap: 4 }}>
+        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          <ScopePill scope={scope} /> <span className="card__note">{about.who}</span>
+        </div>
+        <span className="card__note">{about.can}</span>
+        <span className="card__note">{about.cannot}</span>
+        <span className="card__note">
+          Use it with base URL <code>{baseUrl}</code> and the header{" "}
+          <code>Authorization: Bearer {created.prefix}…</code>
+        </span>
+      </div>
       <p className="card__note" style={{ margin: 0 }}>
         It is stored hashed and cannot be recovered — if it is lost, revoke it and
         create another. <button type="button" className="btn btn--ghost" onClick={onDismiss}>Done</button>
@@ -396,6 +589,24 @@ function KeyRow({
 }) {
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
+  // Raising a key to administrative is confirmed, like revoking: it lets the
+  // key's holder delete models from this machine.
+  const [raising, setRaising] = useState(false);
+  const scope = effectiveScope(value);
+  const legacy = value.legacy === true;
+
+  async function changeScope(next: KeyScope) {
+    setBusy(true);
+    try {
+      await api.setKeyScope(value.id, next);
+      onChange();
+    } catch (cause) {
+      onError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setBusy(false);
+      setRaising(false);
+    }
+  }
 
   async function revoke() {
     setBusy(true);
@@ -423,15 +634,77 @@ function KeyRow({
     >
       <KeyRound size={16} style={{ color: "var(--text-faint)", flexShrink: 0 }} />
       <div style={{ minWidth: 0, flex: 1 }}>
-        <div style={{ fontWeight: 500, display: "flex", gap: 8, alignItems: "center" }}>
+        <div style={{ fontWeight: 500, display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
           {value.name || <span style={{ color: "var(--text-faint)" }}>(unnamed)</span>}
           <code className="tnum" style={{ color: "var(--text-muted)", fontSize: 12.5 }}>
             {value.prefix}…
           </code>
+          {legacy ? (
+            <Pill tone="warn">Full access — created before permissions; choose a scope</Pill>
+          ) : (
+            <ScopePill scope={scope} />
+          )}
         </div>
         <div className="card__note" style={{ marginTop: 3 }}>
           {describeLimit(value.limit)} · {value.today} today · last used {relativeTime(value.last_used)}
         </div>
+        {local && legacy && (
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
+            <button
+              type="button"
+              className="btn"
+              disabled={busy}
+              onClick={() => changeScope("inference")}
+            >
+              Make inference only
+            </button>
+            <button
+              type="button"
+              className="btn btn--ghost"
+              disabled={busy}
+              onClick={() => changeScope("admin")}
+            >
+              Keep administrative
+            </button>
+          </div>
+        )}
+        {local && !legacy && (
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+            {scope === "admin" ? (
+              <button
+                type="button"
+                className="btn btn--ghost"
+                disabled={busy}
+                onClick={() => changeScope("inference")}
+              >
+                Make inference only
+              </button>
+            ) : raising ? (
+              <>
+                <button
+                  type="button"
+                  className="btn btn--danger"
+                  disabled={busy}
+                  onClick={() => changeScope("admin")}
+                >
+                  Confirm: allow managing and deleting models
+                </button>
+                <button type="button" className="btn btn--ghost" onClick={() => setRaising(false)}>
+                  Cancel
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="btn btn--ghost"
+                disabled={busy}
+                onClick={() => setRaising(true)}
+              >
+                Make administrative
+              </button>
+            )}
+          </div>
+        )}
       </div>
       {value.in_last_minute > 0 && (
         <Pill tone="accent">{value.in_last_minute}/min now</Pill>
@@ -460,6 +733,15 @@ function KeyRow({
   );
 }
 
+
+/** A key's scope, as a badge. */
+function ScopePill({ scope }: { scope: KeyScope }) {
+  return scope === "admin" ? (
+    <Pill tone="accent">{SCOPES.admin.label}</Pill>
+  ) : (
+    <Pill tone="neutral">{SCOPES.inference.label}</Pill>
+  );
+}
 
 function BindCard({
   local,

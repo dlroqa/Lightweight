@@ -166,6 +166,10 @@ pub fn app(state: Arc<GatewayState>) -> Router {
             "/api/v1/gateway/keys/{id}/limit",
             axum::routing::put(store_api::set_key_limit),
         )
+        .route(
+            "/api/v1/gateway/keys/{id}/scope",
+            axum::routing::put(store_api::set_key_scope),
+        )
         // Last, so that every route above is matched first: the panel's files
         // can never shadow an endpoint, only fill in what no endpoint claimed.
         .fallback(web::serve)
