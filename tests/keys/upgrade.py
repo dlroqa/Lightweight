@@ -21,6 +21,10 @@ The question this answers: what happens to keys an operator already has?
 6. Downgrade: v0.9.0 can still read the upgraded key file (it ignores the
    scope field) - which also means it treats every key as full access, as the
    documentation warns.
+7. Round trip: v0.9.0 rewrites the file (a create and a revoke), stripping
+   every record's scope; upgraded again, this build restores each chosen scope
+   from the top-level mirror, so inference keys stay inference-only, and a key
+   v0.9.0 created reads as legacy (admin), which is what it was made as.
 
 Usage: upgrade.py <v0.9.0 hermes> <new hermes> <work dir>
 """
@@ -130,6 +134,48 @@ def main() -> None:
     back = hermes(old, home, "key", "list")
     check(back.returncode == 0 and "harness" in back.stdout,
           "v0.9.0 still reads the upgraded key file (and ignores scopes, as documented)")
+
+    # 7. Downgrade and upgrade again. v0.9.0 drops every record's `scope` when
+    #    it rewrites the file; this build must restore each chosen scope from
+    #    the top-level mirror (which v0.9.0 carries through untouched), so an
+    #    inference-only key never comes back as a legacy - administrative - key.
+    chat = hermes(new, home, "--json", "key", "create", "--name", "round-trip-chat", "--scope", "inference")
+    check(chat.returncode == 0, f"this build creates an inference key before the downgrade:\n{chat.stderr}")
+    chat_id = json.loads(chat.stdout or "{}").get("id", "missing")
+    ops = hermes(new, home, "--json", "key", "create", "--name", "round-trip-ops", "--scope", "admin")
+    check(ops.returncode == 0, "this build creates an admin key before the downgrade")
+    ops_id = json.loads(ops.stdout or "{}").get("id", "missing")
+    mirrored = json.loads(keys_file.read_text())
+    check(mirrored.get("scopes", {}).get(chat_id) == "inference"
+          and mirrored.get("scopes", {}).get(ops_id) == "admin",
+          f"each chosen scope is mirrored at the top level ({mirrored.get('scopes')})")
+
+    throwaway = hermes(old, home, "--json", "key", "create", "--name", "made-while-downgraded")
+    check(throwaway.returncode == 0, f"v0.9.0 creates a key in the upgraded file:\n{throwaway.stderr}")
+    throwaway_id = json.loads(throwaway.stdout or "{}").get("id", "missing")
+    revoked = hermes(old, home, "key", "revoke", ops_id)
+    check(revoked.returncode == 0, f"v0.9.0 revokes a key in the upgraded file:\n{revoked.stderr}")
+    rewritten = json.loads(keys_file.read_text())
+    check(all("scope" not in record for record in rewritten.get("keys", [])),
+          "v0.9.0's rewrite stripped every record's scope (the hazard this guards against)")
+    check(rewritten.get("scopes", {}).get(chat_id) == "inference",
+          "v0.9.0's rewrite carried the top-level scope mirror through")
+    old_list = hermes(old, home, "key", "list")
+    check(old_list.returncode == 0 and "round-trip-chat" in old_list.stdout,
+          "v0.9.0 still lists every key after its own rewrite")
+
+    upgraded = json.loads(hermes(new, home, "--json", "key", "list").stdout or "[]")
+    by_id = {record.get("id"): record for record in upgraded}
+    restored = by_id.get(chat_id, {})
+    check(restored.get("scope") == "inference" and restored.get("legacy") is False,
+          f"after upgrading again, the inference key is still inference-only, not legacy admin ({restored})")
+    narrowed_back = by_id.get(legacy.get("id"), {})
+    check(narrowed_back.get("scope") == "inference" and narrowed_back.get("legacy") is False,
+          f"the key narrowed before the downgrade stays narrowed ({narrowed_back})")
+    check(ops_id not in by_id, "the key v0.9.0 revoked stays revoked")
+    made_old = by_id.get(throwaway_id, {})
+    check(made_old.get("scope") == "admin" and made_old.get("legacy") is True,
+          f"a key v0.9.0 created reads as admin (legacy), as it was made ({made_old})")
 
     finish("Upgrade from v0.9.0: existing keys")
 

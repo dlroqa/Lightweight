@@ -201,8 +201,69 @@ struct ApiKeysFile {
     version: u32,
     #[serde(default)]
     keys: Vec<ApiKeyRecord>,
+    /// Every chosen scope again, by key id, at the top level of the file.
+    ///
+    /// A copy kept for one reason: surviving a downgrade. 0.9.0 and earlier
+    /// read each record into a struct with no `scope` field and write it back
+    /// without one, so a single revoke, limit change or key creation made by
+    /// an older build strips every record's scope. Read naively afterwards,
+    /// every inference-only key would come back legacy, and legacy is
+    /// administrative: a downgrade and an upgrade would quietly hand model
+    /// management to keys that were given chat. Those same builds do carry
+    /// unknown *top-level* fields through a rewrite untouched, so the scopes
+    /// are mirrored here, and [`restore_scopes`] puts them back on read.
+    ///
+    /// Regenerated from the records on every write; never consulted for a
+    /// record that still carries its own scope. Values are kept as raw JSON so
+    /// a value this build does not understand cannot make the whole file
+    /// unreadable — see [`restore_scopes`] for what it means instead.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    scopes: serde_json::Map<String, serde_json::Value>,
     #[serde(flatten)]
     unknown: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Put back the scope an older build's rewrite took off a record.
+///
+/// For each record with no scope of its own, the mirror in
+/// [`ApiKeysFile::scopes`] decides:
+///
+/// * the id is not in the mirror — a key from before scopes existed, or one an
+///   older build created (which was full access when it was made): it stays
+///   legacy, administrative until someone chooses;
+/// * the id is there with a scope this build knows — that scope, restored as
+///   if it had never been stripped;
+/// * the id is there with anything else — the key was *explicitly* scoped, by
+///   a build that knew something this one does not. It is read as the least
+///   privilege, [`KeyScope::Inference`], never guessed upwards.
+///
+/// A record that carries its own scope is left exactly as it is: the record is
+/// the source of truth and the mirror only ever its copy. Ids in the mirror
+/// that name no record (keys an older build revoked) are ignored here and
+/// dropped by the next write.
+fn restore_scopes(file: &mut ApiKeysFile) {
+    for record in file.keys.iter_mut().filter(|record| record.scope.is_none()) {
+        if let Some(mirrored) = file.scopes.get(&record.id) {
+            record.scope = Some(
+                mirrored
+                    .as_str()
+                    .and_then(KeyScope::parse)
+                    .unwrap_or(KeyScope::Inference),
+            );
+        }
+    }
+}
+
+/// The mirror [`ApiKeysFile::scopes`] holds for a set of records: every chosen
+/// scope, and nothing for a legacy key, so legacy stays legacy.
+fn mirror_scopes(keys: &[ApiKeyRecord]) -> serde_json::Map<String, serde_json::Value> {
+    keys.iter()
+        .filter_map(|record| {
+            record
+                .scope
+                .map(|scope| (record.id.clone(), serde_json::Value::from(scope.as_str())))
+        })
+        .collect()
 }
 
 /// The api keys file, read and written whole.
@@ -319,17 +380,23 @@ impl ApiKeyStore {
             }
             Err(err) => return Err(StoreError::io("reading api keys", err)),
         };
-        serde_json::from_slice(&bytes).map_err(|err| StoreError::Unreadable {
-            what: "api keys",
-            path: self.path.clone(),
-            reason: err.to_string(),
-        })
+        let mut file: ApiKeysFile =
+            serde_json::from_slice(&bytes).map_err(|err| StoreError::Unreadable {
+                what: "api keys",
+                path: self.path.clone(),
+                reason: err.to_string(),
+            })?;
+        restore_scopes(&mut file);
+        Ok(file)
     }
 
     fn write(&self, file: &ApiKeysFile) -> Result<(), StoreError> {
         let mut file = ApiKeysFile {
             version: FORMAT_VERSION,
             keys: file.keys.clone(),
+            // Rebuilt, never carried over: stale ids go, and a record's own
+            // scope is what is mirrored.
+            scopes: mirror_scopes(&file.keys),
             unknown: file.unknown.clone(),
         };
         // Newest last, so the file reads in creation order.
@@ -569,6 +636,275 @@ mod tests {
         assert!(
             !store.set_scope("missing", KeyScope::Admin).expect("scope"),
             "an unknown id is reported, not created"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // --- Surviving a downgrade --------------------------------------------------
+
+    /// A record exactly as 0.9.0 declares it: the same fields, no `scope`, and
+    /// no catch-all, so anything else on a record is dropped on a rewrite.
+    #[derive(Serialize, Deserialize)]
+    struct V090Record {
+        id: String,
+        name: String,
+        prefix: String,
+        hash: String,
+        created_at: u64,
+        #[serde(default)]
+        limit: RateLimit,
+    }
+
+    /// The file exactly as 0.9.0 declares it: unknown *top-level* fields are
+    /// carried through a rewrite, which is what the scope mirror relies on.
+    #[derive(Serialize, Deserialize)]
+    struct V090File {
+        version: u32,
+        #[serde(default)]
+        keys: Vec<V090Record>,
+        #[serde(flatten)]
+        unknown: serde_json::Map<String, serde_json::Value>,
+    }
+
+    /// Read the file and write it back the way 0.9.0 does, after `edit` —
+    /// which is what an older build's revoke, limit change or create amounts
+    /// to as far as every *other* record is concerned.
+    fn rewrite_as_v090(store: &ApiKeyStore, edit: impl FnOnce(&mut V090File)) {
+        let mut file: V090File =
+            serde_json::from_slice(&std::fs::read(store.path()).expect("read")).expect("parse");
+        edit(&mut file);
+        file.keys.sort_by_key(|record| record.created_at);
+        let mut bytes = serde_json::to_vec_pretty(&file).expect("encode");
+        bytes.push(b'\n');
+        std::fs::write(store.path(), bytes).expect("write");
+    }
+
+    fn raw(store: &ApiKeyStore) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(store.path()).expect("read")).expect("json")
+    }
+
+    fn scope_of(store: &ApiKeyStore, id: &str) -> Option<KeyScope> {
+        store
+            .list()
+            .expect("list")
+            .into_iter()
+            .find(|record| record.id == id)
+            .expect("the key is listed")
+            .scope
+    }
+
+    #[test]
+    fn every_chosen_scope_is_mirrored_at_the_top_level_and_a_legacy_key_is_not() {
+        let (dir, store) = store("mirror");
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(store.path(), V090_FILE).expect("write");
+        let (inference, _) = store
+            .create("chat", RateLimit::default(), KeyScope::Inference)
+            .expect("create");
+        let (admin, _) = store
+            .create("router", RateLimit::default(), KeyScope::Admin)
+            .expect("create");
+        let raw = raw(&store);
+        assert_eq!(raw["scopes"][&inference.id], "inference", "{raw}");
+        assert_eq!(raw["scopes"][&admin.id], "admin", "{raw}");
+        assert!(
+            raw["scopes"].get("0011223344556677").is_none(),
+            "a legacy key must not be mirrored as a choice: {raw}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_older_builds_rewrite_does_not_turn_scoped_keys_into_legacy_admin_keys() {
+        let (dir, store) = store("downgrade");
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(store.path(), V090_FILE).expect("write");
+        let (inference, _) = store
+            .create("chat", RateLimit::default(), KeyScope::Inference)
+            .expect("create");
+        let (admin, _) = store
+            .create("router", RateLimit::default(), KeyScope::Admin)
+            .expect("create");
+
+        // Downgraded: 0.9.0 changes one key's limit, rewriting the whole file.
+        rewrite_as_v090(&store, |file| {
+            file.keys[0].limit = RateLimit {
+                per_minute: Some(7),
+                per_day: None,
+            };
+        });
+        let stripped = raw(&store);
+        assert!(
+            stripped["keys"]
+                .as_array()
+                .expect("keys")
+                .iter()
+                .all(|record| record.get("scope").is_none()),
+            "the simulated old build must strip every record's scope: {stripped}"
+        );
+
+        // Upgraded again: the scopes are back, and the legacy key is still legacy.
+        assert_eq!(scope_of(&store, &inference.id), Some(KeyScope::Inference));
+        assert_eq!(scope_of(&store, &admin.id), Some(KeyScope::Admin));
+        assert_eq!(scope_of(&store, "0011223344556677"), None);
+        let keys = store.list().expect("list");
+        let restored = keys
+            .iter()
+            .find(|record| record.id == inference.id)
+            .expect("listed");
+        assert_eq!(restored.effective_scope(), KeyScope::Inference);
+        assert!(!restored.is_legacy());
+
+        // The next write by this build puts each scope back on its record.
+        assert!(
+            store
+                .set_limit(&admin.id, RateLimit::default())
+                .expect("limit")
+        );
+        let rewritten = raw(&store);
+        let on_record = |id: &str| {
+            rewritten["keys"]
+                .as_array()
+                .expect("keys")
+                .iter()
+                .find(|record| record["id"] == id)
+                .expect("record")["scope"]
+                .clone()
+        };
+        assert_eq!(on_record(&inference.id), "inference");
+        assert_eq!(on_record(&admin.id), "admin");
+        assert!(on_record("0011223344556677").is_null());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_key_an_older_build_created_comes_back_legacy() {
+        // 0.9.0 mints full-access keys; reading one as administrative-until-
+        // chosen is exactly what it was.
+        let (dir, store) = store("downgrade-create");
+        let (inference, _) = store
+            .create("chat", RateLimit::default(), KeyScope::Inference)
+            .expect("create");
+        rewrite_as_v090(&store, |file| {
+            file.keys.push(V090Record {
+                id: "feedfacefeedface".into(),
+                name: "made-while-downgraded".into(),
+                prefix: "sk-lw-feedface".into(),
+                hash: "1".repeat(64),
+                created_at: 1_900_000_000,
+                limit: RateLimit::default(),
+            });
+        });
+        assert_eq!(scope_of(&store, &inference.id), Some(KeyScope::Inference));
+        let created = store
+            .list()
+            .expect("list")
+            .into_iter()
+            .find(|record| record.id == "feedfacefeedface")
+            .expect("listed");
+        assert!(created.is_legacy());
+        assert_eq!(created.effective_scope(), KeyScope::Admin);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_key_an_older_build_revoked_is_dropped_from_the_mirror() {
+        let (dir, store) = store("downgrade-revoke");
+        let (kept, _) = store
+            .create("kept", RateLimit::default(), KeyScope::Inference)
+            .expect("create");
+        let (gone, _) = store
+            .create("gone", RateLimit::default(), KeyScope::Inference)
+            .expect("create");
+        rewrite_as_v090(&store, |file| {
+            file.keys.retain(|record| record.id != gone.id)
+        });
+        assert_eq!(
+            raw(&store)["scopes"][&gone.id],
+            "inference",
+            "the old build carries the mirror through untouched"
+        );
+
+        let keys = store.list().expect("list");
+        assert_eq!(keys.len(), 1, "a stale mirror entry is not a key");
+        assert_eq!(keys[0].id, kept.id);
+        assert!(store.verify("sk-lw-anything").expect("verify").is_none());
+
+        assert!(store.set_scope(&kept.id, KeyScope::Admin).expect("scope"));
+        let raw = raw(&store);
+        assert!(raw["scopes"].get(&gone.id).is_none(), "{raw}");
+        assert_eq!(raw["scopes"][&kept.id], "admin", "{raw}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_mirrored_scope_this_build_does_not_understand_is_read_as_the_least_privilege() {
+        let (dir, store) = store("mirror-unknown");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let mut file: serde_json::Value = serde_json::from_str(V090_FILE).expect("json");
+        file["scopes"] = serde_json::json!({ "0011223344556677": "superuser" });
+        std::fs::write(store.path(), serde_json::to_vec(&file).expect("encode")).expect("write");
+        assert_eq!(
+            scope_of(&store, "0011223344556677"),
+            Some(KeyScope::Inference)
+        );
+        for garbage in [
+            serde_json::json!(7),
+            serde_json::json!(null),
+            serde_json::json!(["admin"]),
+        ] {
+            file["scopes"] = serde_json::json!({ "0011223344556677": garbage.clone() });
+            std::fs::write(store.path(), serde_json::to_vec(&file).expect("encode"))
+                .expect("write");
+            assert_eq!(
+                scope_of(&store, "0011223344556677"),
+                Some(KeyScope::Inference),
+                "{garbage}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_records_own_scope_wins_over_the_mirror() {
+        let (dir, store) = store("mirror-record-wins");
+        let (record, _) = store
+            .create("chat", RateLimit::default(), KeyScope::Inference)
+            .expect("create");
+        let mut file = raw(&store);
+        file["scopes"][&record.id] = serde_json::json!("admin");
+        std::fs::write(store.path(), serde_json::to_vec(&file).expect("encode")).expect("write");
+        assert_eq!(scope_of(&store, &record.id), Some(KeyScope::Inference));
+
+        // And the next write corrects the mirror from the record.
+        assert!(
+            store
+                .set_limit(&record.id, RateLimit::default())
+                .expect("limit")
+        );
+        assert_eq!(raw(&store)["scopes"][&record.id], "inference");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn revoking_and_rescoping_keep_the_mirror_in_step_with_the_records() {
+        let (dir, store) = store("mirror-consistent");
+        let (a, _) = store
+            .create("a", RateLimit::default(), KeyScope::Inference)
+            .expect("create");
+        let (b, _) = store
+            .create("b", RateLimit::default(), KeyScope::Admin)
+            .expect("create");
+        assert!(store.set_scope(&a.id, KeyScope::Admin).expect("scope"));
+        assert_eq!(raw(&store)["scopes"][&a.id], "admin");
+        assert!(store.revoke(&b.id).expect("revoke"));
+        let after = raw(&store);
+        assert!(after["scopes"].get(&b.id).is_none(), "{after}");
+        assert!(store.revoke(&a.id).expect("revoke"));
+        let empty = raw(&store);
+        assert!(
+            empty.get("scopes").is_none(),
+            "an empty mirror is not written: {empty}"
         );
         std::fs::remove_dir_all(&dir).ok();
     }

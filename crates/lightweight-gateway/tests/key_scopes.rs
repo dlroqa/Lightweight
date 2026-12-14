@@ -873,8 +873,10 @@ impl Gateway {
     }
 }
 
-/// Remove the `scope` field from one key in the file, so it reads as a key
-/// written by 0.9.0 or earlier.
+/// Remove the `scope` field from one key in the file, and its entry in the
+/// top-level scope mirror, so it reads as a key written by 0.9.0 or earlier.
+/// (Removing only the record's field is what a downgrade's rewrite does, and
+/// the mirror deliberately undoes that; a key from before scopes has neither.)
 fn forget_scope(store: &ApiKeyStore, id: &str) {
     let mut file: Value =
         serde_json::from_slice(&std::fs::read(store.path()).expect("read keys")).expect("json");
@@ -882,6 +884,9 @@ fn forget_scope(store: &ApiKeyStore, id: &str) {
         if key["id"] == id {
             key.as_object_mut().expect("a record").remove("scope");
         }
+    }
+    if let Some(mirror) = file.get_mut("scopes").and_then(Value::as_object_mut) {
+        mirror.remove(id);
     }
     std::fs::write(
         store.path(),
