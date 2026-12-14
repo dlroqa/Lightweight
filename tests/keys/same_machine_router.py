@@ -182,14 +182,19 @@ def main() -> None:
         started = call("POST", remote("/api/v1/models/download"), key=ADM, body={"id": PINNED})
         status = wait_for_job(remote, started.json().get("job", -1), ADM)
         check(status.get("state") == "succeeded", f"setup: the pinned model is installed ({status})")
-        # One load up front learns the name the node serves the model under, and
-        # fetches the engine so the Router's loads below are quick.
+        # Placement finds the model in the node's catalog by id or alias, and
+        # routing by the name the node serves it under. An alias is both (as in
+        # crates/lightweight-router/tests/placement.rs).
+        named = call("PATCH", remote(f"/api/v1/models/{PINNED}"), key=ADM, body={"alias": "SmolNode"})
+        check(named.status == 200, f"setup: the model is given an alias ({named.status} {named.code})")
+        # One load up front checks the served name, and fetches the engine so
+        # the Router's loads below are quick.
         started = call("POST", remote(f"/api/v1/models/{PINNED}/load"), key=ADM, body={})
         status = wait_for_job(remote, started.json().get("job", -1), ADM)
         check(status.get("state") == "succeeded", f"setup: a first load works ({status})")
         served = [m.get("id") for m in call("GET", remote("/v1/models"), key=INF).json().get("data", [])]
-        check(bool(served), f"setup: the node serves the model as {served}")
-        model = served[0] if served else PINNED
+        check("SmolNode" in served, f"setup: the node serves the model under its alias ({served})")
+        model = "SmolNode"
         check(call("POST", remote("/api/v1/models/unload"), key=ADM, body={}).status == 200, "setup: unload")
 
         # (1a) scoped: the Router reaches the node as another machine.
