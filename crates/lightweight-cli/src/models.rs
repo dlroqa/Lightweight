@@ -6,10 +6,13 @@
 //! starting an engine.
 
 use std::fmt::Write as _;
-use std::path::Path;
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
 
 use lightweight_catalog::install::{AddModel, InstallProgress, Installer};
-use lightweight_catalog::{CatalogStore, InstalledModel, manifest};
+use lightweight_catalog::removal::{self, FileAction, FileState, RemovalRequest, RemovedFile};
+use lightweight_catalog::{CatalogError, CatalogStore, InstalledModel, manifest};
+use lightweight_core::Actionable;
 use lightweight_core::units::Bytes;
 use lightweight_system_info::DataPaths;
 use tokio::sync::mpsc;
@@ -210,11 +213,35 @@ pub enum LocalGateway {
 /// because writing the file under a process that may own it is the outcome
 /// this exists to avoid.
 pub async fn local_gateway(paths: &DataPaths, port: u16) -> Result<LocalGateway, String> {
+    probe_local_gateway(paths, port)
+        .await
+        .map_err(|probe| match probe {
+            ProbeError::Failed(message) => message,
+            ProbeError::Unconfirmed(why) => gateway_in_the_way(port, &why),
+        })
+}
+
+/// Why [`probe_local_gateway`] could not say who owns the catalog.
+///
+/// Kept apart from the sentence that reports it, because that sentence must
+/// name what was *not* done — an alias not changed, a model not removed — and
+/// only the caller knows which.
+enum ProbeError {
+    /// The probe itself could not be made (no HTTP client).
+    Failed(String),
+    /// Something that is, or may be, a Lightweight gateway answered, but did
+    /// not say which data directory it serves.
+    Unconfirmed(String),
+}
+
+/// [`local_gateway`], with the refusal left for the caller to word.
+async fn probe_local_gateway(paths: &DataPaths, port: u16) -> Result<LocalGateway, ProbeError> {
     if port == 0 {
         return Ok(LocalGateway::Absent);
     }
     let base = format!("http://127.0.0.1:{port}");
-    let client = lightweight_download::client("lightweight-cli").map_err(crate::serve::describe)?;
+    let client = lightweight_download::client("lightweight-cli")
+        .map_err(|err| ProbeError::Failed(crate::serve::describe(err)))?;
     let response = match client
         .get(format!("{base}/api/v1/gateway"))
         .timeout(GATEWAY_PROBE_TIMEOUT)
@@ -224,7 +251,7 @@ pub async fn local_gateway(paths: &DataPaths, port: u16) -> Result<LocalGateway,
         Ok(response) => response,
         // Refused or silent: no gateway is serving there.
         Err(err) if err.is_connect() => return Ok(LocalGateway::Absent),
-        Err(err) => return Err(gateway_in_the_way(port, &err.to_string())),
+        Err(err) => return Err(ProbeError::Unconfirmed(err.to_string())),
     };
     let status = response.status();
     let report: Option<serde_json::Value> = if status.is_success() {
@@ -240,7 +267,7 @@ pub async fn local_gateway(paths: &DataPaths, port: u16) -> Result<LocalGateway,
         // port is also Ollama's, so it is only in the way if it says it is a
         // Lightweight gateway — one demanding a key, or an older build.
         return if is_a_lightweight_gateway(&client, &base).await {
-            Err(gateway_in_the_way(port, &format!("it answered {status}")))
+            Err(ProbeError::Unconfirmed(format!("it answered {status}")))
         } else {
             Ok(LocalGateway::Absent)
         };
@@ -420,51 +447,638 @@ fn set_alias(
     Ok(())
 }
 
-/// `hermes models remove <id>`.
-pub fn remove(
-    out: &mut String,
-    store: &mut CatalogStore,
-    id: &str,
-    delete_file: bool,
-) -> Result<(), String> {
-    // By id or by alias; the alias goes with the record either way.
-    let id = store
-        .resolve(id)
-        .map_or_else(|| id.to_owned(), |found| found.id.clone());
-    let model = store.remove(&id).map_err(crate::serve::describe)?;
-    store.save().map_err(crate::serve::describe)?;
+/// The port a gateway serving this profile would be listening on.
+///
+/// The persisted bind (`config/api.json`) or the default. A gateway started
+/// with `--port auto` or a one-off `--port` cannot be found this way, and the
+/// commands that write directly say so in their output.
+pub fn configured_port(paths: &DataPaths) -> u16 {
+    lightweight_store::ApiConfigStore::new(paths.api_config_file())
+        .load()
+        .ok()
+        .and_then(|config| config.port)
+        .unwrap_or(lightweight_gateway::DEFAULT_PORT)
+}
 
-    let _ = writeln!(out, "removed {} from the catalog", model.id);
+/// What `hermes models remove` was asked to do with the model's file, and on
+/// whose authority.
+///
+/// Each flag authorizes exactly one thing, and none implies another:
+///
+/// - `delete` asks for the file *and* the entry to go. On its own it
+///   authorizes nothing: someone must still confirm, either by typing the
+///   model's name at a terminal or with `yes`.
+/// - `yes` confirms, without asking, the deletion of a file Lightweight
+///   *downloaded*. It does not reach an imported file, because "yes" typed into
+///   a script long ago never meant "and destroy my own original".
+/// - `delete_imported_original` confirms deleting an *imported* model's file —
+///   the user's own original, which an import never copies. Only together with
+///   `yes`; the parser enforces that.
+///
+/// With none of them the removal is catalog-only and the file is never touched.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RemoveOptions {
+    pub delete: bool,
+    pub yes: bool,
+    pub delete_imported_original: bool,
+    /// Answer with a JSON object rather than sentences.
+    pub json: bool,
+}
 
-    // An imported file belongs to the user and was never copied, so deleting it
-    // would be deleting something we do not own. The record answers this, so the
-    // CLI and the control API cannot disagree about it.
-    let ours = model.is_ours_to_delete();
-    if delete_file {
-        if ours {
-            match std::fs::remove_file(&model.path) {
-                Ok(()) => {
-                    let _ = writeln!(out, "deleted {}", model.path.display());
-                }
-                Err(err) => {
-                    let _ = writeln!(out, "could not delete {}: {err}", model.path.display());
-                }
-            }
-        } else {
-            let _ = writeln!(
-                out,
-                "left {} where it is: it was imported, not downloaded, so it is not ours to delete",
-                model.path.display()
-            );
+/// Where a confirmation is asked, and whether it can be.
+///
+/// Passed in rather than reached for, so the prompt is tested with a byte
+/// string for a keyboard and a buffer for a screen, and the one decision that
+/// depends on a real terminal — whether anyone is there to ask — is made once,
+/// by the caller, where it can be seen.
+pub struct Terminal<'a> {
+    /// Both the input and the screen the prompt is written to are a terminal.
+    /// Without one, nobody can be asked, so nothing is deleted on a guess.
+    pub interactive: bool,
+    pub input: &'a mut dyn BufRead,
+    pub prompt: &'a mut dyn std::io::Write,
+}
+
+/// What `hermes models remove` did, in the shape of the gateway's answer to
+/// `DELETE /api/v1/models/{id}`, so a script reads one format whichever of the
+/// two made the change.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct RemoveReport {
+    /// The canonical id of the model removed.
+    pub removed: String,
+    /// True only when a file was actually deleted by this command.
+    pub file_deleted: bool,
+    /// `deleted`, `kept`, or `already_missing`.
+    pub file: RemovedFile,
+    /// The file the entry named.
+    pub path: PathBuf,
+    /// Whether the file was the user's own imported original.
+    pub imported: bool,
+    /// `delete` (file and entry) or `catalog_only`.
+    pub operation: &'static str,
+    /// `gateway` when a running gateway made the change, `catalog_file` when
+    /// this command wrote the catalog itself.
+    pub through: &'static str,
+}
+
+/// A removal that did not happen, or happened only in part.
+///
+/// The code is the gateway's (or the catalog's) machine-readable one, kept so
+/// `--json` can report it; the message is the sentence a person reads.
+#[derive(Debug)]
+struct Failure {
+    code: String,
+    message: String,
+}
+
+impl Failure {
+    fn new(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code: code.to_owned(),
+            message: message.into(),
         }
-    } else if ours && model.path.is_file() {
+    }
+
+    fn catalog(err: CatalogError) -> Self {
+        let code = err.code().to_owned();
+        let mut message = crate::serve::describe(err);
+        if code == PARTIAL {
+            message.push_str(RUN_AGAIN);
+        }
+        Self { code, message }
+    }
+}
+
+/// The one outcome that is neither success nor "nothing changed".
+const PARTIAL: &str = "model_file_deleted_catalog_not_saved";
+
+/// Said after a partial outcome, from either path.
+const RUN_AGAIN: &str = "\nThe file has been deleted; the catalog entry remains, shown as missing. \
+     Run the same command again to finish removing the entry.";
+
+/// What the model looks like before anything changes: the record, and — for a
+/// deletion — what is at its path.
+struct Preview {
+    model: InstalledModel,
+    imported: bool,
+    /// `None` for a catalog-only removal, which never looks at the file.
+    file: Option<FileState>,
+}
+
+/// Who will make the change.
+enum Owner {
+    /// A gateway serving this profile, at this base URL.
+    Gateway(String),
+    /// Nobody else: this command writes the catalog file.
+    Direct,
+}
+
+/// `hermes models remove`, made through the running gateway when there is one.
+///
+/// The steps, in order, each one able to stop the next:
+///
+/// 1. **Who owns the catalog.** A gateway serving this profile holds the
+///    catalog in memory, knows which model is loaded and runs one model
+///    operation at a time; writing the file under it would bypass all three,
+///    and its next save would put the entry back. So the change goes through
+///    it, exactly as `models alias` does. Something on the port that cannot be
+///    confirmed stops the command: nothing is removed.
+/// 2. **Preview.** The record and, for a deletion, what is at its path — read
+///    from the gateway or the catalog file, then checked with the same
+///    [`removal::inspect`] the removal itself uses. Any refusal it predicts
+///    (loaded, shared, a link, a changed or unreachable file) is reported now,
+///    before anyone is asked to confirm something that would be refused.
+/// 3. **Authorization** (deletion only), in [`authorize_deletion`]: the typed
+///    name at a terminal, or the flags in a script — never a silent default.
+/// 4. **The removal**, carrying the path that was shown as a precondition so a
+///    confirmation given for one file cannot be applied to another.
+/// 5. **The outcome as it happened.** A refusal and a partial outcome are
+///    errors (a non-zero exit), each saying what did and did not change.
+pub async fn remove_command(
+    out: &mut String,
+    paths: &DataPaths,
+    port: u16,
+    store: &mut CatalogStore,
+    named: &str,
+    options: &RemoveOptions,
+    terminal: Terminal<'_>,
+) -> Result<(), String> {
+    match remove_inner(paths, port, store, named, options, terminal).await {
+        Ok(report) => {
+            if options.json {
+                render_json(out, &report);
+            } else {
+                describe_removal(out, &report, store, port);
+            }
+            Ok(())
+        }
+        Err(failure) => {
+            if options.json {
+                render_json(
+                    out,
+                    &serde_json::json!({
+                        "error": { "message": failure.message, "code": failure.code }
+                    }),
+                );
+            }
+            Err(failure.message)
+        }
+    }
+}
+
+async fn remove_inner(
+    paths: &DataPaths,
+    port: u16,
+    store: &mut CatalogStore,
+    named: &str,
+    options: &RemoveOptions,
+    terminal: Terminal<'_>,
+) -> Result<RemoveReport, Failure> {
+    let owner = match probe_local_gateway(paths, port).await {
+        Ok(LocalGateway::Ours(base)) => Owner::Gateway(base),
+        Ok(LocalGateway::Absent | LocalGateway::OtherProfile) => Owner::Direct,
+        Err(ProbeError::Failed(message)) => {
+            return Err(Failure::new("gateway_unreachable", message));
+        }
+        Err(ProbeError::Unconfirmed(why)) => {
+            return Err(Failure::new(
+                "gateway_unconfirmed",
+                remove_blocked_by_gateway(port, &why),
+            ));
+        }
+    };
+
+    let preview = match &owner {
+        Owner::Gateway(base) => preview_through_gateway(base, store, named, options).await?,
+        Owner::Direct => preview_directly(store, named, options)?,
+    };
+
+    let file = if options.delete {
+        let imported_confirmed = authorize_deletion(&preview, named, options, terminal)?;
+        FileAction::Delete { imported_confirmed }
+    } else {
+        FileAction::Keep
+    };
+
+    match &owner {
+        Owner::Gateway(base) => remove_through_gateway(base, &preview, file).await,
+        Owner::Direct => {
+            let request = RemovalRequest {
+                file,
+                expected_path: Some(&preview.model.path),
+            };
+            let done = removal::remove(store, &preview.model.id, request, None)
+                .map_err(Failure::catalog)?;
+            Ok(RemoveReport {
+                file_deleted: done.file == RemovedFile::Deleted,
+                imported: removal::is_imported(&done.model),
+                removed: done.model.id,
+                file: done.file,
+                path: done.model.path,
+                operation: operation(file),
+                through: "catalog_file",
+            })
+        }
+    }
+}
+
+const fn operation(file: FileAction) -> &'static str {
+    match file {
+        FileAction::Keep => "catalog_only",
+        FileAction::Delete { .. } => "delete",
+    }
+}
+
+/// The record from the catalog file, and what is at its path.
+fn preview_directly(
+    store: &CatalogStore,
+    named: &str,
+    options: &RemoveOptions,
+) -> Result<Preview, Failure> {
+    let model = store.resolve(named).cloned().ok_or_else(|| {
+        Failure::catalog(CatalogError::UnknownModel {
+            id: named.to_owned(),
+        })
+    })?;
+    preview_of(store, model, options)
+}
+
+/// The checks a deletion would make, made now. `store` is used only to find
+/// another record naming the same file.
+fn preview_of(
+    store: &CatalogStore,
+    model: InstalledModel,
+    options: &RemoveOptions,
+) -> Result<Preview, Failure> {
+    let file = if options.delete {
+        match removal::inspect(store, &model).map_err(Failure::catalog)? {
+            FileState::Unreachable => {
+                return Err(Failure::catalog(CatalogError::ModelFileUnreachable {
+                    id: model.id,
+                    path: model.path,
+                }));
+            }
+            state => Some(state),
+        }
+    } else {
+        None
+    };
+    Ok(Preview {
+        imported: removal::is_imported(&model),
+        model,
+        file,
+    })
+}
+
+/// The record as the running gateway holds it, and what is at its path.
+///
+/// The gateway's record is the one that will be removed, so it is the one
+/// shown. The file checks are made here, on the same machine, against the
+/// catalog file the gateway saves; the gateway repeats them all when it acts,
+/// so a check that passes here and fails there is still refused, by it.
+async fn preview_through_gateway(
+    base: &str,
+    store: &CatalogStore,
+    named: &str,
+    options: &RemoveOptions,
+) -> Result<Preview, Failure> {
+    let url = model_url(base, named)?;
+    let client = gateway_client()?;
+    let response = client
+        .get(url)
+        .timeout(GATEWAY_PROBE_TIMEOUT * 3)
+        .send()
+        .await
+        .map_err(|err| {
+            Failure::new(
+                "gateway_unreachable",
+                format!("the gateway at {base} stopped answering ({err}); nothing was removed"),
+            )
+        })?;
+    let status = response.status();
+    let body: serde_json::Value = response.json().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(gateway_failure(status, &body, "nothing was removed"));
+    }
+    let model: InstalledModel = serde_json::from_value(body.clone()).map_err(|err| {
+        Failure::new(
+            "gateway_unreadable",
+            format!(
+                "the gateway at {base} described {named} in a form this command cannot read \
+                 ({err}); nothing was removed"
+            ),
+        )
+    })?;
+    // Unloading is the user's own step, never a side effect of removing.
+    if body["state"].as_str() == Some("loaded") {
+        return Err(Failure::catalog(CatalogError::InUse { id: model.id }));
+    }
+    preview_of(store, model, options)
+}
+
+/// Decide whether this deletion is authorized, asking at the terminal if
+/// that is how it must be decided. Returns whether an imported original has
+/// been confirmed.
+///
+/// - `--yes` decides without asking: enough for a downloaded file; an imported
+///   original also needs `--delete-imported-original`, and without it the
+///   command refuses rather than falling back to asking — a script that said
+///   "yes" meant the narrower thing.
+/// - Otherwise, at a terminal, the user is shown the model, its file, its size
+///   and that the deletion is permanent — and, for an imported model, that the
+///   file is their own original — and must type the model's name. Anything
+///   else, an empty line or the end of input cancels.
+/// - Otherwise nobody can be asked, and nothing is deleted on a guess.
+///
+/// Every refusal here comes before anything has changed.
+fn authorize_deletion(
+    preview: &Preview,
+    named: &str,
+    options: &RemoveOptions,
+    mut terminal: Terminal<'_>,
+) -> Result<bool, Failure> {
+    let model = &preview.model;
+    if options.yes {
+        if preview.imported && !options.delete_imported_original {
+            return Err(Failure::new(
+                "imported_file_confirmation_required",
+                format!(
+                    "{} was imported, so {} is your own original file, not a copy Lightweight made. \
+                     --yes authorizes deleting only files Lightweight downloaded; to delete this \
+                     original as well, pass --delete-imported-original together with --yes. \
+                     Nothing was changed.",
+                    model.id,
+                    model.path.display()
+                ),
+            ));
+        }
+        return Ok(options.delete_imported_original);
+    }
+    if !terminal.interactive {
+        return Err(Failure::new(
+            "confirmation_required",
+            format!(
+                "deleting {} needs confirmation, and there is no terminal to ask on. Nothing was changed.\n\
+                 To delete a file Lightweight downloaded without being asked, pass --delete --yes.\n\
+                 An imported model's file is your own original; deleting it also needs \
+                 --delete-imported-original.\n\
+                 To remove only the catalog entry and keep the file, pass --keep-file instead of --delete.",
+                model.path.display()
+            ),
+        ));
+    }
+
+    let warning = deletion_warning(preview, named);
+    let _ = terminal.prompt.write_all(warning.as_bytes());
+    let _ = terminal.prompt.flush();
+
+    let mut answer = String::new();
+    let confirmed = match terminal.input.read_line(&mut answer) {
+        Ok(0) | Err(_) => false,
+        Ok(_) => {
+            let answer = answer.trim();
+            answer == named || answer == model.id
+        }
+    };
+    if !confirmed {
+        let _ = terminal.prompt.write_all(b"\n");
+        return Err(Failure::new(
+            "cancelled",
+            format!(
+                "cancelled: {} was not removed and {} was not deleted",
+                model.id,
+                model.path.display()
+            ),
+        ));
+    }
+    Ok(preview.imported)
+}
+
+/// The warning shown before a deletion is confirmed at a terminal.
+fn deletion_warning(preview: &Preview, named: &str) -> String {
+    let model = &preview.model;
+    let mut text = String::new();
+    let _ = writeln!(
+        text,
+        "\nThis will PERMANENTLY DELETE a model file from disk.\n"
+    );
+    let _ = writeln!(text, "  model  {}", model.id);
+    if let Some(alias) = &model.alias {
+        let _ = writeln!(text, "  alias  {alias}");
+    }
+    let _ = writeln!(text, "  file   {}", model.path.display());
+    let _ = writeln!(text, "  size   {}", Bytes(model.bytes));
+    let _ = writeln!(
+        text,
+        "  from   {}",
+        if preview.imported {
+            "imported: your own file, never copied"
+        } else {
+            "downloaded by Lightweight"
+        }
+    );
+    let _ = writeln!(text);
+    if preview.file == Some(FileState::Missing) {
         let _ = writeln!(
-            out,
-            "the file is still at {} — pass --delete to remove it too",
+            text,
+            "The file is already missing, so nothing will be deleted from disk; the catalog \
+             entry will be removed."
+        );
+    } else {
+        let _ = writeln!(
+            text,
+            "The file will be deleted from disk, not moved to the trash, and cannot be \
+             recovered. The catalog entry is removed as well."
+        );
+    }
+    if preview.imported {
+        let _ = writeln!(
+            text,
+            "\nWARNING: {} was imported. {} is YOUR ORIGINAL FILE. Lightweight never made a \
+             copy of it, so deleting it here destroys the only copy Lightweight knows of.",
+            model.id,
             model.path.display()
         );
     }
-    Ok(())
+    let _ = writeln!(
+        text,
+        "\nTo keep the file and remove only the catalog entry, cancel and run:\n  \
+         hermes models remove {named} --keep-file\n"
+    );
+    let _ = write!(
+        text,
+        "Type {named} to delete it, or anything else to cancel: "
+    );
+    text
+}
+
+/// `DELETE /api/v1/models/{id}` on the running gateway, as authorized.
+async fn remove_through_gateway(
+    base: &str,
+    preview: &Preview,
+    file: FileAction,
+) -> Result<RemoveReport, Failure> {
+    let mut url = model_url(base, &preview.model.id)?;
+    let (delete_file, confirm_imported_file) = match file {
+        FileAction::Keep => (false, false),
+        FileAction::Delete { imported_confirmed } => (true, imported_confirmed),
+    };
+    url.query_pairs_mut()
+        .append_pair("delete_file", &delete_file.to_string())
+        .append_pair("confirm_imported_file", &confirm_imported_file.to_string())
+        .append_pair("expected_path", &preview.model.path.to_string_lossy());
+    let client = gateway_client()?;
+    let response = client
+        .delete(url)
+        .timeout(GATEWAY_PROBE_TIMEOUT * 3)
+        .send()
+        .await
+        .map_err(|err| {
+            // The request went out; whether it was acted on is not known, and
+            // saying "nothing changed" would be a guess.
+            Failure::new(
+                "gateway_unreachable",
+                format!(
+                    "the gateway at {base} stopped answering ({err}); whether {} was removed is \
+                     not known. `hermes models list` shows the catalog as it is now",
+                    preview.model.id
+                ),
+            )
+        })?;
+    let status = response.status();
+    let body: serde_json::Value = response.json().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(gateway_failure(status, &body, "nothing was removed"));
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Answer {
+        removed: String,
+        file_deleted: bool,
+        file: RemovedFile,
+        path: PathBuf,
+        imported: Option<bool>,
+    }
+    let answer: Answer = serde_json::from_value(body).map_err(|err| {
+        Failure::new(
+            "gateway_unreadable",
+            format!(
+                "the gateway at {base} answered the removal of {} in a form this command cannot \
+                 read ({err}); `hermes models list` shows the catalog as it is now",
+                preview.model.id
+            ),
+        )
+    })?;
+    Ok(RemoveReport {
+        removed: answer.removed,
+        file_deleted: answer.file_deleted,
+        file: answer.file,
+        path: answer.path,
+        imported: answer.imported.unwrap_or(preview.imported),
+        operation: operation(file),
+        through: "gateway",
+    })
+}
+
+/// The gateway's own refusal, which is the authority on why.
+fn gateway_failure(
+    status: reqwest::StatusCode,
+    body: &serde_json::Value,
+    outcome: &str,
+) -> Failure {
+    let code = body["error"]["code"].as_str().unwrap_or("gateway_refused");
+    let mut message = body["error"]["message"].as_str().map_or_else(
+        || format!("the gateway refused ({status}); {outcome}"),
+        str::to_owned,
+    );
+    if code == PARTIAL {
+        message.push_str(RUN_AGAIN);
+    } else if code == "model_operation_in_progress" {
+        message.push_str("; nothing was removed. Try again when it has finished");
+    }
+    Failure::new(code, message)
+}
+
+fn model_url(base: &str, id: &str) -> Result<reqwest::Url, Failure> {
+    let mut url = reqwest::Url::parse(base)
+        .map_err(|err| Failure::new("gateway_unreachable", err.to_string()))?;
+    url.path_segments_mut()
+        .map_err(|()| Failure::new("gateway_unreachable", format!("{base} cannot carry a path")))?
+        .extend(["api", "v1", "models", id]);
+    Ok(url)
+}
+
+fn gateway_client() -> Result<reqwest::Client, Failure> {
+    lightweight_download::client("lightweight-cli")
+        .map_err(|err| Failure::new("gateway_unreachable", crate::serve::describe(err)))
+}
+
+fn remove_blocked_by_gateway(port: u16, why: &str) -> String {
+    format!(
+        "A Lightweight gateway appears to be running on 127.0.0.1:{port}, but this command \
+         could not confirm which catalog it serves ({why}).\n\
+         Remove the model from the panel or with DELETE /api/v1/models/<id>, or stop the \
+         gateway before modifying the catalog with the CLI. Nothing was removed."
+    )
+}
+
+/// The outcome in sentences, never claiming more than happened.
+fn describe_removal(out: &mut String, report: &RemoveReport, store: &CatalogStore, port: u16) {
+    let id = &report.removed;
+    let path = report.path.display();
+    match report.file {
+        RemovedFile::Deleted => {
+            let _ = writeln!(
+                out,
+                "deleted {id}: {path} was deleted from disk and {id} was removed from the catalog"
+            );
+        }
+        RemovedFile::AlreadyMissing => {
+            let _ = writeln!(
+                out,
+                "removed {id} from the catalog; its file was already missing from {path}, so \
+                 nothing was deleted"
+            );
+        }
+        RemovedFile::Kept => {
+            let _ = writeln!(
+                out,
+                "removed {id} from the catalog only; the file was kept at {path}"
+            );
+            if !report.imported {
+                let _ = writeln!(
+                    out,
+                    "  Lightweight downloaded that file and no longer tracks it; delete it \
+                     yourself if you do not need it"
+                );
+            }
+        }
+    }
+    match report.through {
+        "gateway" => {
+            let _ = writeln!(
+                out,
+                "  changed through the running gateway, which saved it and applies it now"
+            );
+        }
+        _ => {
+            let _ = writeln!(
+                out,
+                "  changed in {} directly: no gateway serving this profile answered on \
+                 127.0.0.1:{port}. One running on another port must be restarted to see it.",
+                store.path().display()
+            );
+        }
+    }
+}
+
+fn render_json<T: serde::Serialize>(out: &mut String, value: &T) {
+    // Neither shape rendered here can fail to serialize: plain strings, bools
+    // and a path, which serde writes lossily rather than refusing.
+    if let Ok(text) = serde_json::to_string_pretty(value) {
+        out.push_str(&text);
+        out.push('\n');
+    }
 }
 
 fn installer(paths: &DataPaths) -> Result<Installer, String> {
@@ -664,14 +1278,288 @@ mod tests {
         assert_eq!(check_new_alias(&store, None), Ok(None));
     }
 
-    #[test]
-    fn removing_by_alias_removes_the_model_and_its_name() {
+    /// A keyboard and a screen for the removal prompt, without a terminal.
+    fn terminal<'a>(
+        input: &'a mut &'static [u8],
+        screen: &'a mut Vec<u8>,
+        interactive: bool,
+    ) -> Terminal<'a> {
+        Terminal {
+            interactive,
+            input,
+            prompt: screen,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removing_by_alias_removes_the_model_and_its_name() {
         let mut store = catalog_with(&["a"]);
         store.set_alias("a", Some("Fast")).expect("alias");
         let mut out = String::new();
-        remove(&mut out, &mut store, "Fast", false).expect("remove");
+        let (mut input, mut screen) = (&b""[..], Vec::new());
+        remove_command(
+            &mut out,
+            &DataPaths::rooted_at("unused"),
+            0,
+            &mut store,
+            "Fast",
+            &RemoveOptions::default(),
+            terminal(&mut input, &mut screen, false),
+        )
+        .await
+        .expect("remove");
         assert!(store.is_empty());
         assert!(store.resolve("Fast").is_none());
+        assert!(out.contains("from the catalog only"), "{out}");
+    }
+
+    /// The removal tests below work on real files in a fresh directory, with
+    /// port 0 standing for "no gateway", so the catalog file is changed
+    /// directly. The gateway path has its own tests in `running_gateway`.
+    mod removal_without_a_gateway {
+        use super::super::*;
+        use super::terminal;
+        use lightweight_gguf::fixture::TempDir;
+
+        const TEN_BYTES: &[u8] = b"0123456789";
+
+        fn record(id: &str, path: &Path, downloaded: bool) -> InstalledModel {
+            let source = if downloaded {
+                serde_json::json!({ "kind": "link", "url": "https://example.com/m.gguf" })
+            } else {
+                serde_json::json!({ "kind": "import", "original_path": path })
+            };
+            serde_json::from_value(serde_json::json!({
+                "id": id, "name": id, "path": path, "bytes": TEN_BYTES.len(),
+                "sha256": "00", "integrity": if downloaded { "recorded" } else { "imported" },
+                "source": source, "architecture": "llama", "supported": true, "added_at": 0
+            }))
+            .expect("record")
+        }
+
+        /// A catalog file holding one model `m` whose ten-byte file sits
+        /// beside an unrelated file that must never be touched.
+        fn profile(tag: &str, downloaded: bool) -> (TempDir, CatalogStore, PathBuf) {
+            let dir = TempDir::new(tag);
+            let file = dir.write("m.gguf", TEN_BYTES);
+            dir.write("notes.txt", b"not a model");
+            let mut store = CatalogStore::open(dir.path().join("catalog.json")).expect("open");
+            store
+                .insert(record("m", &file, downloaded))
+                .expect("insert");
+            store.save().expect("save");
+            (dir, store, file)
+        }
+
+        fn ids_on_disk(store: &CatalogStore) -> Vec<String> {
+            CatalogStore::open(store.path())
+                .expect("reopen")
+                .models()
+                .map(|model| model.id.clone())
+                .collect()
+        }
+
+        const DELETE: RemoveOptions = RemoveOptions {
+            delete: true,
+            yes: false,
+            delete_imported_original: false,
+            json: false,
+        };
+
+        /// Run the command with no gateway, typing `typed` if asked.
+        async fn run(
+            store: &mut CatalogStore,
+            options: RemoveOptions,
+            interactive: bool,
+            typed: &'static [u8],
+        ) -> (Result<(), String>, String, String) {
+            let mut out = String::new();
+            let (mut input, mut screen) = (typed, Vec::new());
+            let outcome = remove_command(
+                &mut out,
+                &DataPaths::rooted_at("unused"),
+                0,
+                store,
+                "m",
+                &options,
+                terminal(&mut input, &mut screen, interactive),
+            )
+            .await;
+            (
+                outcome,
+                out,
+                String::from_utf8(screen).expect("the prompt is text"),
+            )
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn typing_the_models_name_at_a_terminal_deletes_its_file_and_entry() {
+            let (dir, mut store, file) = profile("cli-rm-typed", true);
+            let (outcome, out, screen) = run(&mut store, DELETE, true, b"m\n").await;
+            outcome.expect("confirmed");
+            assert!(screen.contains("PERMANENTLY DELETE"), "{screen}");
+            assert!(screen.contains(&file.display().to_string()), "{screen}");
+            assert!(screen.contains("size"), "{screen}");
+            assert!(screen.contains("Type m"), "{screen}");
+            assert!(!file.exists(), "the file is still there");
+            assert!(ids_on_disk(&store).is_empty());
+            assert!(out.contains("was deleted from disk"), "{out}");
+            assert!(out.contains("directly"), "{out}");
+            assert!(
+                dir.path().join("notes.txt").is_file(),
+                "a neighbour was touched"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_wrong_answer_or_the_end_of_input_cancels_and_changes_nothing() {
+            let (_dir, mut store, file) = profile("cli-rm-cancel", true);
+            for typed in [&b"yes\n"[..], &b"M\n"[..], &b"\n"[..], &b""[..]] {
+                let (outcome, out, screen) = run(&mut store, DELETE, true, typed).await;
+                let err = outcome.expect_err("cancelled");
+                assert!(err.contains("cancelled"), "{err}");
+                assert!(screen.contains("Type m"), "it was asked: {screen}");
+                assert!(out.is_empty(), "{out}");
+                assert!(file.is_file(), "the file was deleted on {typed:?}");
+                assert_eq!(ids_on_disk(&store), vec!["m".to_owned()]);
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn the_warning_for_an_imported_model_says_the_file_is_your_original() {
+            let (_dir, mut store, file) = profile("cli-rm-imported-typed", false);
+            let (outcome, _out, screen) = run(&mut store, DELETE, true, b"m\n").await;
+            outcome.expect("confirmed");
+            assert!(screen.contains("YOUR ORIGINAL FILE"), "{screen}");
+            assert!(screen.contains("never copied"), "{screen}");
+            assert!(!file.exists());
+            assert!(ids_on_disk(&store).is_empty());
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn without_a_terminal_a_deletion_needs_yes_and_nothing_changes_without_it() {
+            let (_dir, mut store, file) = profile("cli-rm-script", true);
+            // The right answer is waiting on the input, and still not read:
+            // nobody was asked, so nobody answered.
+            let (outcome, _out, screen) = run(&mut store, DELETE, false, b"m\n").await;
+            let err = outcome.expect_err("refused");
+            assert!(err.contains("--yes"), "{err}");
+            assert!(err.contains("--keep-file"), "{err}");
+            assert!(err.contains("Nothing was changed"), "{err}");
+            assert!(screen.is_empty(), "{screen}");
+            assert!(file.is_file());
+            assert_eq!(ids_on_disk(&store), vec!["m".to_owned()]);
+
+            let yes = RemoveOptions {
+                yes: true,
+                ..DELETE
+            };
+            run(&mut store, yes, false, b"").await.0.expect("--yes");
+            assert!(!file.exists());
+            assert!(ids_on_disk(&store).is_empty());
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn yes_never_reaches_an_imported_original_without_its_own_flag() {
+            let (_dir, mut store, file) = profile("cli-rm-imported-yes", false);
+            let yes = RemoveOptions {
+                yes: true,
+                ..DELETE
+            };
+            // Not even at a terminal: --yes said what it authorizes, and asking
+            // instead would turn a script's refusal into a hang.
+            for interactive in [false, true] {
+                let (outcome, _out, screen) = run(&mut store, yes, interactive, b"m\n").await;
+                let err = outcome.expect_err("refused");
+                assert!(err.contains("--delete-imported-original"), "{err}");
+                assert!(screen.is_empty(), "{screen}");
+                assert!(file.is_file(), "the user's original was deleted");
+                assert_eq!(ids_on_disk(&store), vec!["m".to_owned()]);
+            }
+
+            let both = RemoveOptions {
+                delete_imported_original: true,
+                ..yes
+            };
+            run(&mut store, both, false, b"")
+                .await
+                .0
+                .expect("both flags");
+            assert!(!file.exists());
+            assert!(ids_on_disk(&store).is_empty());
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_refusal_the_preview_predicts_is_reported_without_asking() {
+            let (_dir, mut store, file) = profile("cli-rm-shared", true);
+            store.insert(record("twin", &file, true)).expect("twin");
+            store.save().expect("save");
+            let (outcome, _out, screen) = run(&mut store, DELETE, true, b"m\n").await;
+            let err = outcome.expect_err("refused");
+            assert!(err.contains("twin"), "{err}");
+            assert!(screen.is_empty(), "asked to confirm a refusal: {screen}");
+            assert!(file.is_file());
+            assert_eq!(ids_on_disk(&store).len(), 2);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn catalog_only_removal_says_the_file_was_kept_and_never_claims_a_deletion() {
+            let (_dir, mut store, file) = profile("cli-rm-keep", true);
+            let (outcome, out, screen) =
+                run(&mut store, RemoveOptions::default(), false, b"").await;
+            outcome.expect("catalog-only");
+            assert!(
+                out.contains(&format!(
+                    "removed m from the catalog only; the file was kept at {}",
+                    file.display()
+                )),
+                "{out}"
+            );
+            assert!(!out.contains("was deleted"), "{out}");
+            assert!(screen.is_empty(), "{screen}");
+            assert!(file.is_file());
+            assert!(ids_on_disk(&store).is_empty());
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn json_reports_the_outcome_and_a_refusal_alike() {
+            let (_dir, mut store, file) = profile("cli-rm-json", true);
+            let json = RemoveOptions {
+                json: true,
+                ..DELETE
+            };
+            let (outcome, out, _) = run(&mut store, json, false, b"").await;
+            assert!(outcome.is_err());
+            let refusal: serde_json::Value = serde_json::from_str(&out).expect("JSON");
+            assert_eq!(refusal["error"]["code"], "confirmation_required");
+            assert!(file.is_file());
+
+            let json = RemoveOptions { yes: true, ..json };
+            let (outcome, out, _) = run(&mut store, json, false, b"").await;
+            outcome.expect("removed");
+            let report: serde_json::Value = serde_json::from_str(&out).expect("JSON");
+            assert_eq!(report["removed"], "m");
+            assert_eq!(report["file"], "deleted");
+            assert_eq!(report["file_deleted"], true);
+            assert_eq!(report["imported"], false);
+            assert_eq!(report["operation"], "delete");
+            assert_eq!(report["through"], "catalog_file");
+            assert_eq!(report["path"], file.display().to_string());
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_missing_file_is_reported_as_already_missing_and_the_entry_goes() {
+            let (_dir, mut store, file) = profile("cli-rm-missing", true);
+            std::fs::remove_file(&file).expect("remove by hand");
+            let yes = RemoveOptions {
+                yes: true,
+                ..DELETE
+            };
+            let (outcome, out, _) = run(&mut store, yes, false, b"").await;
+            outcome.expect("removed");
+            assert!(out.contains("already missing"), "{out}");
+            assert!(ids_on_disk(&store).is_empty());
+        }
     }
 
     mod running_gateway {
@@ -871,6 +1759,124 @@ mod tests {
             assert!(err.contains("appears to be running"), "{err}");
             assert!(err.contains("stop the gateway"), "{err}");
             assert_eq!(alias_on_disk(&paths, &id), None, "nothing was written");
+        }
+
+        /// Remove `named` from `paths`' profile with the gateway on `port`, with
+        /// no terminal to ask on.
+        async fn remove_with(
+            paths: &DataPaths,
+            port: u16,
+            named: &str,
+            options: RemoveOptions,
+        ) -> (Result<(), String>, String) {
+            let mut store = CatalogStore::open(paths.catalog_file()).expect("catalog");
+            let mut out = String::new();
+            let (mut input, mut screen) = (&b""[..], Vec::new());
+            let outcome = remove_command(
+                &mut out,
+                paths,
+                port,
+                &mut store,
+                named,
+                &options,
+                super::terminal(&mut input, &mut screen, false),
+            )
+            .await;
+            (outcome, out)
+        }
+
+        fn on_disk(paths: &DataPaths, id: &str) -> bool {
+            CatalogStore::open(paths.catalog_file())
+                .expect("catalog")
+                .get(id)
+                .is_some()
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_catalog_only_removal_through_the_gateway_keeps_the_file() {
+            let (dir, paths, id) = profile("cli-rm-gw-keep").await;
+            let file = dir.path().join("Qwen3-8B-Q4_K_M.gguf");
+            let (port, state) = serve(&paths).await;
+
+            let (outcome, out) = remove_with(&paths, port, &id, RemoveOptions::default()).await;
+            outcome.expect("catalog-only");
+            assert!(out.contains("from the catalog only"), "{out}");
+            assert!(out.contains("running gateway"), "{out}");
+            assert!(file.is_file(), "a catalog-only removal touched the file");
+            let held = state.manager().expect("manager").resolve(&id).await;
+            assert!(held.is_none(), "the running gateway still holds it");
+            assert!(!on_disk(&paths, &id));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn an_imported_original_is_deleted_through_the_gateway_only_with_both_flags() {
+            let (dir, paths, id) = profile("cli-rm-gw-imported").await;
+            let file = dir.path().join("Qwen3-8B-Q4_K_M.gguf");
+            let (port, state) = serve(&paths).await;
+            let yes = RemoveOptions {
+                delete: true,
+                yes: true,
+                ..RemoveOptions::default()
+            };
+
+            let (outcome, _) = remove_with(&paths, port, &id, yes).await;
+            let err = outcome.expect_err("--yes alone");
+            assert!(err.contains("--delete-imported-original"), "{err}");
+            assert!(file.is_file(), "the user's original was deleted");
+            assert!(on_disk(&paths, &id));
+
+            let both = RemoveOptions {
+                delete_imported_original: true,
+                json: true,
+                ..yes
+            };
+            let (outcome, out) = remove_with(&paths, port, &id, both).await;
+            outcome.expect("both flags");
+            let report: serde_json::Value = serde_json::from_str(&out).expect("JSON");
+            assert_eq!(report["file"], "deleted", "{out}");
+            assert_eq!(report["imported"], true, "{out}");
+            assert_eq!(report["through"], "gateway", "{out}");
+            assert!(!file.exists(), "the file is still there");
+            let held = state.manager().expect("manager").resolve(&id).await;
+            assert!(held.is_none(), "the running gateway still holds it");
+            assert!(!on_disk(&paths, &id));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_gateway_that_cannot_be_confirmed_stops_a_removal() {
+            let (dir, paths, id) = profile("cli-rm-gw-unknown").await;
+            let file = dir.path().join("Qwen3-8B-Q4_K_M.gguf");
+            let app = axum::Router::new()
+                .route(
+                    "/api/v1/gateway",
+                    axum::routing::get(|| async { axum::http::StatusCode::UNAUTHORIZED }),
+                )
+                .route(
+                    "/version",
+                    axum::routing::get(|| async {
+                        axum::Json(serde_json::json!({ "build": "hermes-gateway-9.9.9" }))
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            let options = RemoveOptions {
+                delete: true,
+                yes: true,
+                delete_imported_original: true,
+                json: false,
+            };
+            let (outcome, _) = remove_with(&paths, port, &id, options).await;
+            let err = outcome.expect_err("must not write under an unknown gateway");
+            assert!(err.contains("appears to be running"), "{err}");
+            assert!(err.contains("Nothing was removed"), "{err}");
+            assert!(file.is_file());
+            assert!(on_disk(&paths, &id));
         }
     }
 
