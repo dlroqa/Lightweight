@@ -475,6 +475,10 @@ impl ModelManager {
     ///
     /// The operation lock is held for the whole removal, file and record, so
     /// no install or load can start between the checks and the delete.
+    ///
+    /// `resident` is taken as given. A caller that reads it from the live
+    /// engine must use [`Self::remove_unless_resident`] instead, which reads it
+    /// only once the lock is held; see there for why.
     pub async fn remove(
         &self,
         id: &str,
@@ -482,6 +486,40 @@ impl ModelManager {
         resident: Option<&ModelId>,
     ) -> Result<Removal, ManagerError> {
         let _busy = self.operation.try_lock().map_err(|_| ManagerError::Busy)?;
+        self.remove_locked(id, request, resident).await
+    }
+
+    /// [`Self::remove`], with the loaded model read from `engine` *after* the
+    /// operation lock is taken.
+    ///
+    /// The order is the point. `load_model` makes a model resident while it
+    /// holds the operation lock. Reading the resident model first and taking
+    /// the lock second left a window: a load of this very model could finish
+    /// and release the lock in between, and the removal would then go ahead
+    /// believing nothing was loaded — deleting the weights from under the
+    /// engine that had just opened them. With the lock held first, no load can
+    /// start or finish until the removal is over, so the resident model read
+    /// here is the one that stays resident throughout. (An unload may still
+    /// happen meanwhile; that can only make the refusal stale, never unsafe.)
+    pub async fn remove_unless_resident(
+        &self,
+        id: &str,
+        request: RemovalRequest<'_>,
+        engine: &crate::catalog::Catalog,
+    ) -> Result<Removal, ManagerError> {
+        let _busy = self.operation.try_lock().map_err(|_| ManagerError::Busy)?;
+        let resident = engine.resident().await;
+        self.remove_locked(id, request, resident.as_ref().map(|model| &model.id))
+            .await
+    }
+
+    /// The removal itself; the caller holds the operation lock.
+    async fn remove_locked(
+        &self,
+        id: &str,
+        request: RemovalRequest<'_>,
+        resident: Option<&ModelId>,
+    ) -> Result<Removal, ManagerError> {
         let mut catalog = self.catalog.lock().await;
         let loaded = resident.map(ModelId::slug);
         let removal = lightweight_catalog::removal::remove(&mut catalog, id, request, loaded)?;
@@ -1381,6 +1419,51 @@ mod tests {
             manager.get("neighbour").await.is_some(),
             "another model went with it"
         );
+    }
+
+    #[tokio::test]
+    async fn the_model_the_engine_holds_is_read_under_the_lock_and_refused() {
+        // `remove_unless_resident` is what the HTTP handler calls: the loaded
+        // model comes from the engine, read once the operation lock is held,
+        // so a load that finished a moment ago is seen and its file kept.
+        let dir = Scratch::new("resident");
+        let file = dir.file("ours.gguf", b"GGUF");
+        let manager = manager();
+        holding(&manager, vec![record("ours", file.clone(), downloaded())]).await;
+        let engine = crate::catalog::shared(Some(ResidentModel {
+            id: lightweight_core::ModelId::with_context("ours", 4096),
+            alias: None,
+            instance: lightweight_core::InstanceId::new(),
+            n_ctx: 4096,
+            architecture: "llama".into(),
+            param_count: None,
+            quantization: None,
+            model_max_context_length: None,
+            ram_verdict: None,
+            backend: None,
+            model_path: file.display().to_string(),
+            effective: lightweight_core::RuntimeParams::default().with_context(4096),
+        }));
+
+        let err = manager
+            .remove_unless_resident("ours", DELETE, &engine)
+            .await
+            .expect_err("the loaded model must be refused");
+        assert_eq!(err.code(), "model_in_use");
+        assert!(file.is_file(), "the loaded model's file was deleted");
+        assert!(
+            manager.get("ours").await.is_some(),
+            "the record was dropped"
+        );
+
+        // Once nothing is loaded the same call goes ahead.
+        engine.set_resident(None).await;
+        let removal = manager
+            .remove_unless_resident("ours", DELETE, &engine)
+            .await
+            .expect("removed once unloaded");
+        assert_eq!(removal.file, RemovedFile::Deleted);
+        assert!(!file.exists());
     }
 
     #[tokio::test]

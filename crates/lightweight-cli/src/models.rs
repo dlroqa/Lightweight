@@ -242,8 +242,7 @@ async fn probe_local_gateway(paths: &DataPaths, port: u16) -> Result<LocalGatewa
         return Ok(LocalGateway::Absent);
     }
     let base = format!("http://127.0.0.1:{port}");
-    let client = lightweight_download::client("lightweight-cli")
-        .map_err(|err| ProbeError::Failed(crate::serve::describe(err)))?;
+    let client = loopback_client().map_err(ProbeError::Failed)?;
     let response = match client
         .get(format!("{base}/api/v1/gateway"))
         .timeout(GATEWAY_PROBE_TIMEOUT)
@@ -363,7 +362,7 @@ async fn alias_through_gateway(
     url.path_segments_mut()
         .map_err(|()| format!("{base} cannot carry a path"))?
         .extend(["api", "v1", "models", model]);
-    let client = lightweight_download::client("lightweight-cli").map_err(crate::serve::describe)?;
+    let client = loopback_client()?;
     let response = client
         .patch(url)
         .json(&serde_json::json!({ "alias": alias }))
@@ -1005,6 +1004,16 @@ fn gateway_failure(
         message.push_str(RUN_AGAIN);
     } else if code == "model_operation_in_progress" {
         message.push_str("; nothing was removed. Try again when it has finished");
+    } else if code == "imported_file_local_only" {
+        // This command does run on the gateway's machine, over loopback, so
+        // the gateway refusing it as remote means something between them, or
+        // the gateway's own configuration, made the request look relayed.
+        message.push_str(
+            "\nThis command did run on this machine, yet the gateway did not treat its \
+             request as local. Check that the gateway was not started to refuse \
+             same-machine privileges, and that nothing on this machine relays loopback \
+             traffic to it. Nothing was removed.",
+        );
     }
     Failure::new(code, message)
 }
@@ -1019,8 +1028,25 @@ fn model_url(base: &str, id: &str) -> Result<reqwest::Url, Failure> {
 }
 
 fn gateway_client() -> Result<reqwest::Client, Failure> {
-    lightweight_download::client("lightweight-cli")
-        .map_err(|err| Failure::new("gateway_unreachable", crate::serve::describe(err)))
+    loopback_client().map_err(|err| Failure::new("gateway_unreachable", err))
+}
+
+/// The client for talking to the gateway on this machine's loopback address.
+///
+/// Never through a proxy. An `HTTP_PROXY` set for downloads would otherwise
+/// carry these requests too: a proxy elsewhere cannot reach this machine's
+/// `127.0.0.1` at all, and one on this machine (cntlm, a corporate agent)
+/// relays them with headers such as `Via` or `X-Forwarded-For`, which the
+/// gateway rightly reads as "relayed, not a person at this machine" — so a
+/// same-machine deletion of an imported original would be refused for a
+/// command that was, in fact, run on the machine.
+fn loopback_client() -> Result<reqwest::Client, String> {
+    lightweight_download::ensure_provider();
+    reqwest::Client::builder()
+        .user_agent("lightweight-cli")
+        .no_proxy()
+        .build()
+        .map_err(|err| format!("could not build an HTTP client: {err}"))
 }
 
 fn remove_blocked_by_gateway(port: u16, why: &str) -> String {

@@ -80,7 +80,7 @@ const ON_GATEWAY_MACHINE: RemovalContext = { onGatewayMachine: true };
 
 /** Why an imported original cannot be deleted from a page elsewhere. */
 export const IMPORTED_LOCAL_ONLY =
-  "An imported original can only be deleted on the computer running the Gateway, and this page is open on another one. To take the model off the list and keep the file, cancel and choose “Remove from list…”.";
+  "An imported original can only be deleted on the computer running the Gateway, and this page is open on another one (or through a network address, tunnel or proxy). To take the model off the list and keep the file, cancel and choose “Remove from list…”. To delete the file, do it on that computer: in the Lightweight app, or with `hermes models remove <id> --delete` (over SSH on a server).";
 
 export interface RemovalPlan {
   kind: RemovalKind;
@@ -170,7 +170,7 @@ export function removalPlan(
     );
     consequences.push("To keep the file, cancel and choose “Remove from list…” instead.");
     consequences.push(
-      "An imported original can only be deleted on the computer running the Gateway — never from another computer, whatever key it uses.",
+      "An imported original can only be deleted on the computer running the Gateway, at its own local address — never from another computer, through a network (LAN) address, or through a tunnel or proxy, whatever key is used.",
     );
     pathLabel = "Your original file — will be deleted";
     confirm = "Delete model and original file";
